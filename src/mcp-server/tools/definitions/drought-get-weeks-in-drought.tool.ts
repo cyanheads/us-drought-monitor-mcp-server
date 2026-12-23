@@ -5,7 +5,10 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { effectiveLimit, pageLimit } from '../../../config/page-limits.js';
-import { droughtService } from '../../../services/drought/drought-service.js';
+import {
+  droughtService,
+  isLegacyConnecticutCounty,
+} from '../../../services/drought/drought-service.js';
 import { AreaSchema, ProvenanceSchema } from '../../../services/drought/types.js';
 import { renderWorkflow } from '../../../services/drought/workflow-format.js';
 import { RangeSchema, WeeksRowSchema } from '../../../services/drought/workflow-schema.js';
@@ -173,11 +176,12 @@ export const droughtGetWeeksInDroughtTool = tool('drought_get_weeks_in_drought',
         : {}),
     });
     const result = await droughtService.weeks({ ...input, limit }, ctx.signal);
-    const empty = !result.totalCount
-      ? result.effectiveRange
-        ? 'No counties meet this threshold; call drought_get_weeks_in_drought with a lower minWeeks or minCategory, or a wider date range.'
-        : 'No published map weeks overlap this range; call drought_get_weeks_in_drought with the coverage shown by drought_list_reference(topic=coverage).'
-      : undefined;
+    const empty =
+      !result.totalCount && !isLegacyConnecticutCounty(result.county)
+        ? result.effectiveRange
+          ? 'No counties meet this threshold; call drought_get_weeks_in_drought with a lower minWeeks or minCategory, or a wider date range.'
+          : 'No published map weeks overlap this range; call drought_get_weeks_in_drought with the coverage shown by drought_list_reference(topic=coverage).'
+        : undefined;
     const notice = [result.guidance, empty].filter(Boolean).join(' ');
     if (notice) ctx.enrich.notice(notice);
     return result;

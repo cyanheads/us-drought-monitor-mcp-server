@@ -11,7 +11,10 @@ import {
   producerPageMaximum,
 } from '../../../config/page-limits.js';
 import { dataframeService } from '../../../services/drought/dataframe-service.js';
-import { droughtService } from '../../../services/drought/drought-service.js';
+import {
+  droughtService,
+  isLegacyConnecticutCounty,
+} from '../../../services/drought/drought-service.js';
 import { pageProducer } from '../../../services/drought/producer-pagination.js';
 import {
   AreaSchema,
@@ -241,8 +244,14 @@ export const droughtGetTimeseriesTool = tool('drought_get_timeseries', {
           : {}),
       });
     }
+    const allLegacyConnecticut =
+      result.areas.length > 0 &&
+      result.areas.length === (result.metadata_pages?.areas?.total ?? result.areas.length) &&
+      result.areas.every(isLegacyConnecticutCounty);
     const missing = !result.rowCount
-      ? 'No USDM observations are available for the resolved areas and published weeks; call drought_get_timeseries with a different range or drought_list_reference(topic=coverage).'
+      ? allLegacyConnecticut
+        ? undefined
+        : 'No USDM observations are available for the resolved areas and published weeks; call drought_get_timeseries with a different range or drought_list_reference(topic=coverage).'
       : result.missingObservations.length
         ? 'Missing observations are disclosed by component and date; null DSCI does not mean zero drought.'
         : undefined;

@@ -171,4 +171,5 @@ export const WeeksRowSchema = z
 export type WeeklyRow = z.infer<typeof WeeklyRowSchema>;
 export type ComparisonRow = z.infer<typeof ComparisonRowSchema>;
 export type DateRun = z.infer<typeof DateRunSchema>;
+export type MetadataPages = z.infer<typeof MetadataPagesSchema>;
 export type StageHandle = z.infer<typeof StageHandleSchema>;

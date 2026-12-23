@@ -29,7 +29,13 @@ import {
   type UsdmClient,
   usdmClient,
 } from './usdm-client.js';
-import type { ComparisonRow, DateRun, StageHandle, WeeklyRow } from './workflow-schema.js';
+import type {
+  ComparisonRow,
+  DateRun,
+  MetadataPages,
+  StageHandle,
+  WeeklyRow,
+} from './workflow-schema.js';
 import { CategoricalBucketsSchema, CumulativeBucketsSchema } from './workflow-schema.js';
 
 /** Complete producer rows cross this boundary before preview selection or staging. */
@@ -71,10 +77,12 @@ const legacyConnecticut = new Set([
 ]);
 const legacyGuidance =
   'USDM serves Connecticut by planning region, whose boundaries differ from legacy counties. Call drought_list_reference with topic: counties, state: CT and select a planning-region identifier.';
+/** Return whether an area is one of the eight legacy Connecticut county FIPS. */
+export function isLegacyConnecticutCounty(area: Area | null | undefined): boolean {
+  return area?.areaType === 'county' && legacyConnecticut.has(area.id);
+}
 function legacyNotice(areas: Area[]): string | undefined {
-  return areas.some((area) => area.areaType === 'county' && legacyConnecticut.has(area.id))
-    ? legacyGuidance
-    : undefined;
+  return areas.some(isLegacyConnecticutCounty) ? legacyGuidance : undefined;
 }
 function rangeWeeks(start: string, end: string): number {
   return Math.floor((Date.parse(end) - Date.parse(start)) / 604800000) + 1;
@@ -477,6 +485,9 @@ export class DroughtService {
     return {
       ...full.metadata,
       ...staged.metadata,
+      ...(staged.metadata && 'metadata_pages' in staged.metadata
+        ? { metadata_pages: staged.metadata.metadata_pages as MetadataPages }
+        : {}),
       rows: staged.rows as WeeklyRow[],
       staging: staged.staging,
     };

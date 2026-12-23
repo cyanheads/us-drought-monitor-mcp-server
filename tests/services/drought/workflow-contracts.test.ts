@@ -249,9 +249,11 @@ describe('drought public consumption paths', () => {
       expect(text(result)).toContain('limitNotice');
     }
   });
-  it.each(['09001', 'Fairfield County, CT'])(
-    'preserves empty success and planning-region guidance for %s on every observation workflow',
+  it.each(['09001', '09015', 'Fairfield County, CT'])(
+    'preserves empty success and planning-region guidance alone for %s on every observation workflow',
     async (aoi) => {
+      const legacyGuidance =
+        'USDM serves Connecticut by planning region, whose boundaries differ from legacy counties. Call drought_list_reference with topic: counties, state: CT and select a planning-region identifier.';
       const definitions = await tools((url) =>
         url.pathname === '/api/USStatistics/GetDSCI'
           ? [{ mapDate: latest, name: 'CONUS', dsci: 1 }]
@@ -263,9 +265,21 @@ describe('drought public consumption paths', () => {
           areas: [{ areaType: 'county', aoi }],
           ...range,
         }),
+        await runToolContract(definitions.timeseries, {
+          areas: [{ areaType: 'county', aoi }],
+          startDate: '2024-03-12',
+          endDate: '2024-03-18',
+        }),
         await runToolContract(definitions.weeks, {
           county: aoi,
           ...range,
+          minCategory: 'D1',
+          minWeeks: 1,
+        }),
+        await runToolContract(definitions.weeks, {
+          county: aoi,
+          startDate: '2024-03-12',
+          endDate: '2024-03-18',
           minCategory: 'D1',
           minWeeks: 1,
         }),
@@ -273,14 +287,71 @@ describe('drought public consumption paths', () => {
       for (const result of results) {
         expect(result.isError).not.toBe(true);
         expect(result.structuredContent).toMatchObject({
-          guidance: expect.stringContaining('planning region'),
-          notice: expect.stringContaining('state: CT'),
+          guidance: legacyGuidance,
+          notice: legacyGuidance,
         });
-        expect(text(result)).toContain('planning region');
-        expect(text(result)).toContain('drought_list_reference');
+        const rendered = text(result);
+        expect(rendered).toContain(`> ${legacyGuidance}`);
+        expect(rendered).not.toContain('No USDM observations');
+        expect(rendered).not.toContain('No counties meet this threshold');
+        expect(rendered).not.toContain('No published map weeks overlap');
       }
     },
   );
+  it('suppresses generic empty advice for all-legacy CT series but keeps it when mixed with a non-legacy county', async () => {
+    const legacyGuidance =
+      'USDM serves Connecticut by planning region, whose boundaries differ from legacy counties. Call drought_list_reference with topic: counties, state: CT and select a planning-region identifier.';
+    const definitions = await tools((url) =>
+      url.pathname === '/api/USStatistics/GetDSCI'
+        ? [{ mapDate: latest, name: 'CONUS', dsci: 1 }]
+        : [],
+    );
+    const multiLegacy = await runToolContract(definitions.timeseries, {
+      areas: [
+        { areaType: 'county', aoi: '09001' },
+        { areaType: 'county', aoi: '09003' },
+      ],
+      ...range,
+    });
+    expect(multiLegacy.structuredContent).toMatchObject({
+      guidance: legacyGuidance,
+      notice: legacyGuidance,
+    });
+    expect(text(multiLegacy)).not.toContain('No USDM observations');
+
+    const mixedEmpty = await runToolContract(definitions.timeseries, {
+      areas: [
+        { areaType: 'county', aoi: '09001' },
+        { areaType: 'county', aoi: '09110' },
+      ],
+      ...range,
+    });
+    expect(mixedEmpty.structuredContent).toMatchObject({
+      guidance: legacyGuidance,
+      notice: `${legacyGuidance} No USDM observations are available for the resolved areas and published weeks; call drought_get_timeseries with a different range or drought_list_reference(topic=coverage).`,
+    });
+    expect(text(mixedEmpty)).toContain('No USDM observations');
+
+    vi.resetModules();
+    const partialDefinitions = await tools((url) =>
+      url.pathname === '/api/USStatistics/GetDSCI'
+        ? [{ mapDate: latest, name: 'CONUS', dsci: 1 }]
+        : [{ ...observation, fips: '09110', county: 'Capitol Planning Region', state: 'CT' }],
+    );
+    const mixedPartial = await runToolContract(partialDefinitions.timeseries, {
+      areas: [
+        { areaType: 'county', aoi: '09001' },
+        { areaType: 'county', aoi: '09110' },
+      ],
+      ...range,
+    });
+    expect(mixedPartial.structuredContent).toMatchObject({
+      rowCount: 1,
+      guidance: legacyGuidance,
+      notice: `${legacyGuidance} Missing observations are disclosed by component and date; null DSCI does not mean zero drought.`,
+    });
+    expect(text(mixedPartial)).toContain('Missing observations are disclosed');
+  });
   it('declares and mirrors upstream request rejection without retry', async () => {
     const definitions = await tools();
     definitions.fetcher.mockResolvedValue(new Response('', { status: 400 }));
