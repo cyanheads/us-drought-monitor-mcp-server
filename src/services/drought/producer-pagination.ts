@@ -87,7 +87,7 @@ export async function pageProducer<K extends Kind>(
 ): Promise<{ result: Results[K] & Page; effective: number | undefined }> {
   const tenant = ctx.tenantId ?? 'default';
   const hasProvider = getCanvas() !== undefined;
-  if (input.cursor !== undefined && (hasProvider || !input.canvas_id)) {
+  if (input.cursor && (hasProvider || !input.canvas_id)) {
     ctx.signal.throwIfAborted();
     if (hasProvider) invalidCursor();
     prune();

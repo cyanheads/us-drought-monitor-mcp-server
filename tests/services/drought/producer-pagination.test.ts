@@ -128,14 +128,53 @@ describe('producer pagination', () => {
       expect(definitions.fetcher).toHaveBeenCalledTimes(calls);
     },
   );
-  it('rejects blank, malformed, foreign, changed, tampered and expired cursors without fetch', async () => {
+  it('treats blank cursor as omitted on both producers without analytics', async () => {
+    const { compare, series } = await fixture();
+    for (const [tool, input] of [
+      [compare, compareInput],
+      [series, seriesInput],
+    ] as const) {
+      const fullOmitted = await runToolContract(tool, input, tenant('owner'));
+      const fullBlank = await runToolContract(tool, { ...input, cursor: '' }, tenant('owner'));
+      expect(fullBlank.isError).not.toBe(true);
+      expect(fullBlank.structuredContent).toEqual(fullOmitted.structuredContent);
+      expect(text(fullBlank)).toEqual(text(fullOmitted));
+      expect(fullBlank.structuredContent).not.toHaveProperty('nextCursor');
+
+      const pagedOmitted = await runToolContract(tool, { ...input, limit: 1 }, tenant('owner'));
+      const pagedBlank = await runToolContract(
+        tool,
+        { ...input, limit: 1, cursor: '' },
+        tenant('owner'),
+      );
+      expect(pagedBlank.isError).not.toBe(true);
+      const blankPage = tool.output.parse(pagedBlank.structuredContent);
+      const omittedPage = tool.output.parse(pagedOmitted.structuredContent);
+      expect(blankPage.rows).toEqual(omittedPage.rows);
+      expect(blankPage).toMatchObject({ hasMore: true, nextCursor: expect.any(String) });
+      if (!blankPage.nextCursor)
+        throw new Error('Expected continuation from blank-cursor first page');
+      expect(text(pagedBlank)).toContain(blankPage.nextCursor);
+      const next = await runToolContract(
+        tool,
+        { ...input, limit: 2, cursor: blankPage.nextCursor },
+        tenant('owner'),
+      );
+      expect(next.isError).not.toBe(true);
+      expect([...blankPage.rows, ...tool.output.parse(next.structuredContent).rows]).toEqual(
+        tool.output.parse(fullOmitted.structuredContent).rows,
+      );
+    }
+  });
+  it('rejects whitespace, malformed, foreign, changed, tampered and expired cursors without fetch', async () => {
     const { compare, series, fetcher } = await fixture();
     const first = await runToolContract(compare, { ...compareInput, limit: 1 }, tenant('owner'));
     const { nextCursor } = compare.output.parse(first.structuredContent);
     if (!nextCursor) throw new Error('Expected an inline continuation');
     const calls = fetcher.mock.calls.length;
     const bad = await Promise.all([
-      runToolContract(compare, { ...compareInput, cursor: '' }, tenant('owner')),
+      runToolContract(compare, { ...compareInput, cursor: '   ' }, tenant('owner')),
+      runToolContract(series, { ...seriesInput, cursor: '   ' }, tenant('owner')),
       runToolContract(compare, { ...compareInput, cursor: 'malformed' }, tenant('owner')),
       runToolContract(compare, { ...compareInput, cursor: nextCursor }, tenant('other')),
       runToolContract(series, { ...seriesInput, cursor: nextCursor }, tenant('owner')),
@@ -195,6 +234,16 @@ describe('producer pagination', () => {
       structuredContent: { error: { data: { reason: 'canvas_unavailable' } } },
     });
     expect(text(explicit)).toContain('canvas_unavailable');
+    const explicitWithCursor = await runToolContract(series, {
+      ...seriesInput,
+      canvas_id: 'aaaaaaaaaa',
+      limit: 1,
+      cursor: nextCursor,
+    });
+    expect(explicitWithCursor).toMatchObject({
+      isError: true,
+      structuredContent: { error: { data: { reason: 'canvas_unavailable' } } },
+    });
   });
   it('returns exhausted, empty and clamped inline pages and enforces strict caps', async () => {
     const { series, compare } = await fixture();
@@ -327,6 +376,36 @@ describe('producer pagination', () => {
         offset: 201,
       });
       expect(pastEnd.structuredContent).toMatchObject({ rows: [], next_offset: null });
+
+      const blankSeries = await runToolContract(series, {
+        ...input,
+        limit: 2,
+        cursor: '',
+        canvas_id: result.staging.canvas_id,
+      });
+      expect(blankSeries.isError).not.toBe(true);
+      expect(series.output.parse(blankSeries.structuredContent)).toMatchObject({
+        rowCount: 201,
+        staging: { canvas_id: result.staging.canvas_id, row_count: 201 },
+      });
+
+      const compare = (await import('@/mcp-server/tools/definitions/drought-compare-areas.tool.js'))
+        .droughtCompareAreasTool;
+      const blankCompare = await runToolContract(compare, {
+        ...compareInput,
+        cursor: '',
+        canvas_id: '',
+      });
+      expect(blankCompare.isError).not.toBe(true);
+      expect(compare.output.parse(blankCompare.structuredContent).comparedCount).toBe(3);
+
+      for (const badCursor of ['   ', 'not-a-cursor']) {
+        const rejected = await runToolContract(compare, { ...compareInput, cursor: badCursor });
+        expect(rejected).toMatchObject({
+          isError: true,
+          structuredContent: { error: { data: { reason: 'invalid_cursor' } } },
+        });
+      }
     } finally {
       setCanvas(undefined);
       await canvas.shutdown(createMockContext());
