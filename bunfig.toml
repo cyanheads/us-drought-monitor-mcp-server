@@ -13,3 +13,7 @@ minimumReleaseAgeExcludes = ["@cyanheads/mcp-ts-core"]
 # Socket scans every package before install (malware, typosquats, CVEs).
 # Note: configuring a scanner disables Bun's auto-install.
 scanner = "@socketsecurity/bun-security-scanner"
+
+[run]
+# Execute scripts through Bun's runtime (e.g., `bun run test` runs Vitest on Bun).
+bun = true

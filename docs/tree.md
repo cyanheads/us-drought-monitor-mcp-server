@@ -1,6 +1,6 @@
 # us-drought-monitor-mcp-server - Directory Structure
 
-Generated on: 2026-11-21 17:09:19
+Generated on: 2026-12-23 18:33:08
 
 ```text
 us-drought-monitor-mcp-server/
@@ -233,6 +233,7 @@ us-drought-monitor-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
