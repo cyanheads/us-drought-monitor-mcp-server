@@ -797,6 +797,17 @@ describe('real DuckDB staged data and bounded SQL', () => {
       (await query(`SELECT TRY_CAST(name AS INTEGER) AS n FROM ${handle.table_name}`)).rows,
     ).toEqual([{ n: null }, { n: null }, { n: null }]);
   });
+  it.each([
+    ['change', 'percentage_points'],
+    ['value', 'percent'],
+  ])('labels a staged %s ranking in the units ranked', async (rankBy, unit) => {
+    const result = await stage(3, ctx(), {
+      metadata: { ...metadata, unit: 'percent', changeUnit: 'percentage_points', rankBy },
+    });
+    expect(result.staging?.columns.find((column) => column.name === 'rankedValue')?.unit).toBe(
+      unit,
+    );
+  });
   it('preserves aggregate query tableMetadata beyond the former preview threshold', async () => {
     const provenance = { credit: 'x'.repeat(7_000) };
     const first = (await stage(3, ctx(), { metadata: { provenance } })).staging!;
@@ -809,7 +820,14 @@ describe('real DuckDB staged data and bounded SQL', () => {
     expect(JSON.stringify(expectedMetadata).length).toBeLessThan(80_000);
     await expect(
       service.query(
-        { canvas_id: first.canvas_id, sql: 'SELECT 1 AS value', limit: 1, offset: 0 },
+        {
+          canvas_id: first.canvas_id,
+          sql: expectedMetadata
+            .map(({ name }) => `SELECT 1 AS value FROM ${name}`)
+            .join(' UNION ALL '),
+          limit: 1,
+          offset: 0,
+        },
         ctx(),
       ),
     ).resolves.toMatchObject({ rows: [{ value: 1 }], tableMetadata: expectedMetadata });

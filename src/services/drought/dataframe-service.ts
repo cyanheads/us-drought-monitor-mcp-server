@@ -66,6 +66,28 @@ function reasonOf(error: unknown): string | undefined {
     ? error.data.reason
     : undefined;
 }
+/** Only relay the framework's public diagnostic and hint, never binderMessage or the cause. */
+function sqlDiagnostic(error: McpError, reason: 'invalid_sql' | 'sql_execution_error'): never {
+  const pointer = error.message.lastIndexOf('\n\nLINE ');
+  const message = pointer < 0 ? error.message : error.message.slice(0, pointer);
+  // DuckDB reports the closing delimiter or offset when the user's expression ends early.
+  if (
+    pointer >= 0 &&
+    /^\n\nLINE \d+: \) AS drought_result LIMIT \d+ OFFSET \d+/.test(error.message.slice(pointer))
+  ) {
+    throw validationError('The SQL statement is incomplete.', {
+      reason,
+      recovery: { hint: 'Complete the expression and close any open parentheses before retrying.' },
+    });
+  }
+  const recovery = error.data?.recovery;
+  const hint =
+    recovery && typeof recovery === 'object' && 'hint' in recovery ? recovery.hint : undefined;
+  throw validationError(message, {
+    reason,
+    ...(typeof hint === 'string' ? { recovery: { hint } } : {}),
+  });
+}
 /** Remove engine payloads, causes and path-bearing binder details at the public boundary. */
 function safeError(error: unknown, dropping = false): never {
   const reason = reasonOf(error);
@@ -99,16 +121,11 @@ function safeError(error: unknown, dropping = false): never {
       'Call drought_dataframe_describe with the same canvas_id, or re-stage the data.',
       { reason },
     );
-  if (reason === 'invalid_sql' || reason === 'sql_parse_error')
-    throw validationError(
-      'SQL could not bind or parse; inspect columns with drought_dataframe_describe and retry.',
-      { reason: 'invalid_sql' },
-    );
-  if (reason === 'sql_execution_error')
-    throw validationError(
-      'SQL could not evaluate these rows; retry using TRY_CAST or a narrower filter.',
-      { reason },
-    );
+  if (error instanceof McpError) {
+    if (reason === 'invalid_sql' || reason === 'sql_parse_error')
+      sqlDiagnostic(error, 'invalid_sql');
+    if (reason === 'sql_execution_error') sqlDiagnostic(error, reason);
+  }
   if (reason === 'sql_read_only' || Object.values(SQL_GATE_REASONS).some((item) => item === reason))
     throw validationError('Query only staged tables using a single read expression.', {
       reason: 'sql_read_only',
@@ -407,7 +424,9 @@ export class DataframeService {
             column.name === 'dsci'
               ? 'index'
               : column.type === 'DOUBLE'
-                ? column.name === 'change' && typeof metadata.changeUnit === 'string'
+                ? (column.name === 'change' ||
+                    (column.name === 'rankedValue' && metadata.rankBy === 'change')) &&
+                  typeof metadata.changeUnit === 'string'
                   ? metadata.changeUnit
                   : typeof metadata.unit === 'string'
                     ? metadata.unit
@@ -641,15 +660,18 @@ export class DataframeService {
     try {
       const instance = await engine().acquire(input.canvas_id, ctx, { signal });
       // Original text gates run before the provider parses and checks the wrapped read plan.
+      const expression = queryExpression(input.sql);
       const result = await instance.query(
-        `SELECT * FROM (${queryExpression(input.sql)}\n) AS drought_result LIMIT ${input.limit + 1} OFFSET ${input.offset}`,
+        `SELECT * FROM (${expression.sql}\n) AS drought_result LIMIT ${input.limit + 1} OFFSET ${input.offset}`,
         { rowLimit: input.limit + 1, denySystemCatalogs: true, signal },
       );
-      const tables = await instance.describe();
-      const tableMetadata = tables.map((table) => {
-        const metadata = this.metadata(ctx.tenantId, instance.canvasId, table.name);
-        return { name: table.name, provenance: metadata.provenance ?? null };
-      });
+      const tables = expression.sources.size ? await instance.describe() : [];
+      const tableMetadata = tables
+        .filter((table) => expression.sources.has(table.name.toLowerCase()))
+        .map((table) => {
+          const metadata = this.metadata(ctx.tenantId, instance.canvasId, table.name);
+          return { name: table.name, provenance: metadata.provenance ?? null };
+        });
       const rows = result.rows.slice(0, input.limit);
       const has_more = rows.length < result.rows.length || result.truncated === true;
       signal.throwIfAborted();

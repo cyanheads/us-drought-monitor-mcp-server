@@ -61,7 +61,9 @@ export const droughtDataframeQueryTool = tool('drought_dataframe_query', {
           })
           .describe('One staged source table and its retained attribution.'),
       )
-      .describe('Bounded table identity and source provenance.'),
+      .describe(
+        'Attribution for staged tables named as sources in this SQL, once per table. Empty for a read with no staged source.',
+      ),
   }),
   enrichment: {
     effectiveLimit: z

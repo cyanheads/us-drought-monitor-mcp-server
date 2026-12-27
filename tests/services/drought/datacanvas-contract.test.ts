@@ -88,9 +88,12 @@ function parity(result: Awaited<ReturnType<typeof runToolContract>>) {
         /&(amp|lt|gt|quot|apos);/g,
         (_, entity: string) => ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[entity] ?? '',
       );
-  const decoded = [...html.matchAll(/<code[^>]*>([\s\S]*?)<\/code>/g)]
-    .flatMap((match) => scalars(JSON.parse(decode(match[1] ?? ''))))
-    .filter((value) => !(typeof value === 'string' && /^https:\/\/[^\s<>]+$/.test(value)));
+  const decoded = [...html.matchAll(/<code[^>]*>([\s\S]*?)<\/code>|<a href="([^"]*)"/g)].flatMap(
+    (match) =>
+      match[2] === undefined
+        ? scalars(JSON.parse(decode(match[1] ?? '')))
+        : [decodeURI(decode(match[2]))],
+  );
   const { totalCount, effectiveLimit, limitNotice, ...domain } = result.structuredContent as Record<
     string,
     unknown
@@ -99,15 +102,10 @@ function parity(result: Awaited<ReturnType<typeof runToolContract>>) {
     expect(rendered).toContain(`**effectiveLimit:** ${effectiveLimit}`);
   if (typeof limitNotice === 'string') expect(rendered).toContain(limitNotice);
   if (typeof totalCount === 'number') expect(rendered).toContain(`${totalCount} total`);
-  const values = scalars(domain).filter(
-    (value) => !(typeof value === 'string' && /^https:\/\/[^\s<>]+$/.test(value)),
+  const values = scalars(domain).map((value) =>
+    typeof value === 'string' && value.startsWith('https://') ? decodeURI(value) : value,
   );
   expect(decoded).toEqual(values);
-  for (const value of scalars(result.structuredContent))
-    if (typeof value === 'string' && value.startsWith('https://'))
-      expect(
-        [...html.matchAll(/<a href="([^"]*)"/g)].map((match) => decodeURI(decode(match[1] ?? ''))),
-      ).toContain(decodeURI(value));
 }
 
 beforeEach(async () => {
@@ -401,7 +399,7 @@ describe('dataframe public contracts', () => {
     expect(result.structuredContent).toMatchObject({ rows: [{ huge: 'x'.repeat(80001) }] });
     expect(text(result.content)).toContain('x'.repeat(80001));
   });
-  it('preserves nested query JSON once while linking every nested URL', async () => {
+  it('preserves nested query URLs once as part of their JSON values', async () => {
     const result = await runToolContract(
       queryTool,
       {
@@ -419,6 +417,7 @@ describe('dataframe public contracts', () => {
       ],
     });
     parity(result);
+    expect(text(result.content).match(/https:\/\/example.org/g)).toHaveLength(2);
   });
   it('preserves metadata-view spellings as ordinary string values', async () => {
     const result = await runToolContract(
@@ -630,9 +629,119 @@ describe('dataframe public contracts', () => {
     });
     expect(text(result.content)).toContain('drought_dataframe_describe');
   });
+  it('keeps attribution on exact and qualified staged references', async () => {
+    const name = handle.table_name;
+    for (const sql of [
+      `FROM main."${name.toUpperCase()}"`,
+      `WITH x AS (FROM ${name}) SELECT * FROM x WHERE false`,
+      `FROM histogram('main.${name}', row_id)`,
+      `FROM query('FROM ${name}')`,
+      `FROM query($$SELECT * FROM ${name}$$)`,
+      `WITH ${name}(x) AS (SELECT 1) FROM main.${name}`,
+      `SELECT * FROM (WITH ${name} AS (SELECT 1) FROM ${name}) x, ${name}`,
+    ]) {
+      const result = await runToolContract(
+        queryTool,
+        { canvas_id: handle.canvas_id, sql },
+        options(),
+      );
+      expect(result.structuredContent).toMatchObject({
+        tableMetadata: [{ name, provenance: source.provenance }],
+      });
+      expect(text(result.content)).toContain(source.provenance.sourceUrls[0]!);
+    }
+  });
+  it('attributes only named tables, ignoring comments, constants and aliases', async () => {
+    const context = createMockContext({ tenantId });
+    const second = await dataframeService.withAdmission(context, (stage) =>
+      stage({
+        kind: 'timeseries',
+        rows: original,
+        metadata: { provenance: { credit: 'unrelated credit' } },
+        limit: 1,
+        canvas_id: handle.canvas_id,
+        signal: context.signal,
+      }),
+    );
+    const a = handle.table_name;
+    const b = second.staging!.table_name;
+    const query = (sql: string) =>
+      runToolContract(queryTool, { canvas_id: handle.canvas_id, sql }, options());
+    const one = await query(`WITH x AS (FROM ${a}) SELECT count(*) FROM x /* ${b} */`);
+    expect(one.structuredContent).toMatchObject({
+      tableMetadata: [{ name: a, provenance: source.provenance }],
+    });
+    expect(text(one.content)).not.toContain('unrelated credit');
+    const two = await query(`SELECT * FROM ${a} a JOIN (FROM ${b}) b USING (row_id)`);
+    expect(
+      queryTool.output
+        .parse(two.structuredContent)
+        .tableMetadata.map((t) => t.name)
+        .sort(),
+    ).toEqual([a, b].sort());
+    expect(text(two.content)).toContain('unrelated credit');
+    for (const sql of [
+      'SELECT 1',
+      `SELECT '${b}', $$${a}$$ -- ${b}`,
+      `SELECT 'main.${a}'`,
+      `SELECT x.${a} FROM (SELECT 1 AS ${a}) AS x`,
+      `SELECT 1 AS "${a}"`,
+      `WITH ${b} AS (SELECT 1) FROM ${b}`,
+      `WITH ${a}(v) AS (SELECT 1) FROM ${a}`,
+      `WITH x AS (SELECT 1 AS ${a}) SELECT 1, ${a} FROM x`,
+    ]) {
+      const none = await query(sql);
+      expect(none.structuredContent).toMatchObject({ tableMetadata: [] });
+      expect(text(none.content)).not.toContain('unrelated credit');
+    }
+    const all = await runToolContract(describeTool, { canvas_id: handle.canvas_id }, options());
+    expect(describeTool.output.parse(all.structuredContent).tables).toHaveLength(2);
+  });
   it.each([
-    ['invalid_sql', 'SELECT ('],
-    ['sql_execution_error', `SELECT CAST('not an integer' AS INTEGER)`],
+    ['SELECT count(*) weeks FROM TABLE_NAME', 'invalid_sql', /syntax error.*weeks/i, /Put AS/],
+    ['SELECT d2d4 FROM TABLE_NAME', 'invalid_sql', /Candidate bindings:.*d2_d4/, /column/i],
+    [
+      'SELECT dateadd(mapDate) FROM TABLE_NAME',
+      'invalid_sql',
+      /Did you mean.*date_add/,
+      /function/,
+    ],
+    [
+      "SELECT CAST('not an integer' AS INTEGER)",
+      'sql_execution_error',
+      /convert string/i,
+      /TRY_CAST/,
+    ],
+    ['SELECT (', 'invalid_sql', /incomplete/i, /complet/i],
+    ['SELECT 1\nWHERE', 'invalid_sql', /incomplete/i, /complet/i],
+    ['SELECT 1 0', 'invalid_sql', /near "0"/, /syntax/i],
+  ] as const)(
+    'shows the repair for %s without the paging wrapper',
+    async (statement, reason, diagnostic, advice) => {
+      const result = await runToolContract(
+        queryTool,
+        {
+          canvas_id: handle.canvas_id,
+          sql: statement.replace('TABLE_NAME', handle.table_name),
+          offset: reason === 'invalid_sql' ? 42 : 0,
+        },
+        options(),
+      );
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message: expect.stringMatching(diagnostic),
+          data: { reason, recovery: { hint: expect.stringMatching(advice) } },
+        },
+      });
+      expect(text(result.content)).toMatch(diagnostic);
+      expect(text(result.content)).toMatch(advice);
+      expect(JSON.stringify(result)).not.toMatch(
+        /LINE \d+:|\^\^|drought_result|OFFSET 42|binderMessage|node_modules|\/private\/|\.cpp/,
+      );
+    },
+  );
+  it.each([
     ['sql_read_only', 'SELECT * FROM information_schema.tables'],
     ['sql_read_only', 'SELECT 1 AS duckdb_tables'],
     ['sql_read_only', 'SELECT 1 AS "pg_class"'],
@@ -763,9 +872,18 @@ describe('dataframe public contracts', () => {
           signal: context.signal,
         }),
       );
+    const described = await runToolContract(
+      describeTool,
+      { canvas_id: handle.canvas_id },
+      options(),
+    );
+    const sql = describeTool.output
+      .parse(described.structuredContent)
+      .tables.map((t) => `SELECT 1 AS n FROM ${t.name}`)
+      .join(' UNION ALL ');
     const result = await runToolContract(
       queryTool,
-      { canvas_id: handle.canvas_id, sql: 'SELECT 1' },
+      { canvas_id: handle.canvas_id, sql },
       options(),
     );
     expect(result.isError).not.toBe(true);
