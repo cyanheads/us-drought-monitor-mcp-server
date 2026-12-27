@@ -1,6 +1,6 @@
 # us-drought-monitor-mcp-server - Directory Structure
 
-Generated on: 2026-12-27 17:51:13
+Generated on: 2026-12-27 18:13:43
 
 ```text
 us-drought-monitor-mcp-server/
@@ -27,6 +27,7 @@ us-drought-monitor-mcp-server/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
+│   ├── 0.4.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
