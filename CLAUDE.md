@@ -2,9 +2,9 @@
 
 **Server:** us-drought-monitor-mcp-server
 **Version:** 0.3.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -51,7 +51,11 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 ### Workflow tools
 
-The eight definitions live in `src/mcp-server/tools/definitions/`; `src/index.ts` registers seven by default and gates `drought_dataframe_drop` with `disabledTool`. The caller guide in `skills/us-drought-monitor-guide/SKILL.md` is served through skill resources; there are no prompts.
+The nine definitions live in `src/mcp-server/tools/definitions/`; `src/index.ts` registers eight by default and gates `drought_dataframe_drop` with `disabledTool`. The caller guide in `skills/us-drought-monitor-guide/SKILL.md` is served through skill resources; there are no prompts.
+
+Use `drought_get_weekly_summary` for the authors’ discussion. Verify the file’s release date against its map week before returning any text. Point snapshots require Census county coverage and a dated NDMC intersection. Only confirm `None` after establishing that the archive holds the map. Preserve unknown and ambiguous outcomes.
+
+Keep county postal expansion exclusive to time series. Count selectors before expansion, report failures with the original indices and size batches against the encoded query. Preserve competition ties at source precision. `rankBy` controls the units of `rankedValue` and which observations are required.
 
 `drought_get_timeseries` and `drought_compare_areas` serve inline cursor reads from the retained snapshot. Fresh acquisitions enter the producer admission pool before contacting USDM. Keep full-result counts and guidance alongside the returned rows. See the tool definitions for the staging callback, recovery contracts and enrichment on both `content[]` and `structuredContent`.
 
@@ -59,19 +63,21 @@ Time-series metadata stays complete inline when it fits. Overflow automatically 
 
 Admission bounds acquisition before fetching, including inline results. Use separate two-slot producer and query pools. Admit eight FIFO waiters per pool for up to 15 seconds, honoring caller cancellation. Return `staging_busy` when a queue is full or a wait expires. At the four-canvas process cap, reuse only the caller tenant's most recently used service-owned canvas with fewer than eight live tables. Successful staging, querying and describing update that order. Explicit token reuse relinquishes service ownership; never evict live tables. Retained-capacity errors recommend token reuse or expiry and expose the earliest relevant expiry when known.
 
-Duration acquisition sends one request per deduplicated state and merges all rows before county filtering or paging. Consecutive counts are bounded by the effective map window; `startMayExtendEarlier` and `endMayContinue` disclose uncertainty at its Tuesday start and Monday end. Keep non-consecutive rows free of these flags. Abort and settle all sibling requests on failure.
+Use a single FIPS request for county durations and a blank selector for nationwide non-consecutive totals. Fetch explicit state lists and nationwide streaks per state. Sort complete results before paging and bind the sort to the cursor. Consecutive counts are bounded by the effective map window; `startMayExtendEarlier` and `endMayContinue` disclose uncertainty at its Tuesday start and Monday end. Keep non-consecutive rows free of these flags. Abort and settle all sibling requests on failure.
 
 Only the eight legacy Connecticut FIPS `09001`, `09003`, `09005`, `09007`, `09009`, `09011`, `09013`, `09015` are excluded from comparisons. Preserve their discoverability and empty-success observation contracts, with planning-region guidance through `drought_list_reference(topic: counties, state: CT)`. Never generalize from `currentUsdm: false` or map county boundaries to planning regions.
 
 ### Reference bundle
 
-`src/data/reference.json` is the generated offline geography bundle (states, counties, tribal areas, climate divisions, River Forecast Centers, HUCs) with source URLs, vintages and SHA-256 hashes. Refresh it only with `bun run scripts/update-reference-data.ts`, which downloads the official Census and USDM tables, validates them and writes the file atomically; never hand-edit it or fetch references at startup. `src/services/drought/reference-bundle.ts` encodes and decodes the stored form.
+`src/data/reference.json` is the generated offline geography bundle (states, counties, tribal areas, climate divisions, River Forecast Centers, HUCs, operational regions and urban areas) with source URLs, vintages and SHA-256 hashes. Refresh it only with `bun run scripts/update-reference-data.ts`, which downloads the official Census, USDM and NDMC records, validates them and writes the file atomically; never hand-edit it or fetch references at startup. `src/services/drought/reference-bundle.ts` encodes and decodes the stored form.
 
 River Forecast Centers use `areaType: river_forecast_center` and reference topic `river_forecast_centers`; resolve official bundled codes or exact names, rejecting unknown RFCs locally. Validate metric `riverForecastCenterName` and DSCI `name` against the requested area. Support area percentages, square miles and DSCI; population stays unsupported. Supported population snapshots and population series carry `provenance.populationInterpretation` through retained describe/query metadata, preserving source precision and the official methodology link without inferring a census vintage.
 
+For the nine regional families, use the bundle’s identifiers, display names and verified upstream aliases. A missing week does not disprove membership. Match returned identities within the requested family and reject duplicate observations.
+
 Climate references include postal states from NOAA's contiguous climate codes plus USDM's verified 49xx Alaska mapping; never interpret climate prefixes as state FIPS. Reference state filters support counties and climate divisions. `parentHuc` selects descendants of an existing shorter level 2/4/6 parent before pagination; normalized parent and state filters bind cursors. Topic dependencies select both source metadata and provenance URLs, including mapping evidence and shared attribution/interpretation sources.
 
-Render object-record collections, including retained metadata, as lossless JSON-cell tables. Preserve clickable provenance URLs and row units. Explicit reference, duration, SQL and retained-metadata pages return the effective count, fewer only at exhaustion, with complete values regardless of width. Defaults are 25 for references/durations/SQL, 20 for comparison previews/metadata. Clamp positive integer reference/producer/duration limits to 200, query limits to 500 and metadata limits to 100, populating optional `effectiveLimit` and `limitNotice` enrichment; retain all continuation. `DROUGHT_CLAMP_LIMITS=false` advertises and enforces maxima instead; clamps emit a request log and `drought.limit_clamps` counter. Size thresholds select producer staging and metadata prefixes only; singletons and fixed metadata never fail solely on output size. Without a provider or explicit token, producers return complete inline results if `limit` is omitted. A supplied limit returns a count-based page from the same retained snapshot. Bind cursor reads to the tenant, tool and normalized inputs. Keep acquisition, retention, tenant, expiry and capacity failures intact. Preserve blank optional dates and strict calendar validation. SQL normalization applies original-expression text gates, rejects multiple statements and positively identified writes, and removes only one terminal delimiter outside literals/comments; full provider parser and plan gates remain authoritative. Never restrict reads to a keyword allowlist.
+Render object rows as JSON cells with direct URL cells as short links and snapshot maps as images. Keep nested JSON exact, scalar arrays together and provenance links outside nested cells. SQL returns attribution only for referenced tables. Preserve the provider’s safe repair hints and strip engine excerpts, paging wrapper text and internal details. Explicit reference, duration, SQL and retained-metadata pages return the effective count, fewer only at exhaustion, with complete values regardless of width. Defaults are 25 for references/durations/SQL, 20 for comparison previews/metadata. Clamp positive integer reference/producer/duration limits to 200, query limits to 500 and metadata limits to 100, populating optional `effectiveLimit` and `limitNotice` enrichment; retain all continuation. `DROUGHT_CLAMP_LIMITS=false` advertises and enforces maxima instead; clamps emit a request log and `drought.limit_clamps` counter. Size thresholds select producer staging and metadata prefixes only; singletons and fixed metadata never fail solely on output size. Without a provider or explicit token, producers return complete inline results if `limit` is omitted. A supplied limit returns a count-based page from the same retained snapshot. Bind cursor reads to the tenant, tool and normalized inputs. Keep acquisition, retention, tenant, expiry and capacity failures intact. Preserve blank optional dates and strict calendar validation. SQL normalization applies original-expression text gates, rejects multiple statements and positively identified writes, and removes only one terminal delimiter outside literals/comments; full provider parser and plan gates remain authoritative. Never restrict reads to a keyword allowlist.
 
 ### Configuration and startup
 
@@ -142,10 +148,16 @@ src/
   index.ts                              # Identity, tool registration and canvas setup
   config/canvas-config.ts               # Analytical defaults and opt-in drop
   data/reference.json                   # Generated official geography bundle
-  mcp-server/tools/definitions/         # Eight drought tool definitions
+  mcp-server/tools/definitions/         # Nine drought tool definitions
   services/canvas-accessor.ts           # Configured framework DataCanvas
   services/drought/
     drought-service.ts                  # Snapshots, series, rankings and duration
+    current-severity.ts                 # Area and point snapshots
+    point-severity.ts                   # Census county and NDMC category lookup
+    weekly-summary.ts                   # Dated USDM discussions
+    geography-plan.ts                   # Selector expansion and observation batches
+    observation-identity.ts             # Geography joins across source formats
+    selector-errors.ts                  # Indexed selector failures
     dataframe-service.ts                # Admission, staging, metadata and SQL
     query-expression.ts                 # Original SQL text gates and terminal delimiter
     usdm-client.ts                      # Fixed-origin bounded HTTP acquisition
@@ -177,7 +189,7 @@ scripts/update-reference-data.ts        # Maintainer refresh of src/data/referen
 
 Skills are modular instructions in `framework-skills/` at the project root. Read them directly when a task matches — e.g., `framework-skills/add-tool/SKILL.md` when adding a tool. `bun run list-skills` prints the full registry. The directory is deliberately not `skills/`: Claude Code and Codex auto-load a plugin's root `skills/`, so a server that ships `.claude-plugin/` or `.codex-plugin/` would hand these development skills to every agent that installs it. Keep `skills/` free for skills meant for those agents.
 
-**Agent skill directory:** Copy skills into the directory your agent discovers (Claude Code: `.claude/skills/`, others: equivalent). Skills then load as context without referencing `framework-skills/` paths. After framework updates, run the `maintenance` skill — Phase B re-syncs the agent directory.
+**Agent skill directory:** Copy `framework-skills/` into the directory your agent discovers (Claude Code: `.claude/skills/`, others: equivalent). Skills then load as context without referencing `framework-skills/` paths. After framework updates, run the `maintenance` skill — Phase B re-syncs the agent directory.
 
 Available skills:
 
@@ -237,7 +249,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -300,7 +312,7 @@ security: false                            # optional — true ONLY for a source
 
 **Every release goes through a straight-through release PR** — `git-wrapup`'s "Release PR mode", mode `straight-through`. One release run follows `git-wrapup` then `release-and-publish`: create `release/<version>` before committing, push the stack and open the PR, read checks and code-scanning alerts, then fast-forward `main` locally with `git merge --ff-only`, tag, push, and publish. Never merge through the GitHub UI or `gh pr merge`, and never rewrite pushed commits.
 
-Publish to npm, the MCP Registry, GitHub Releases with the `.mcpb` bundle, and GHCR for `linux/amd64` and `linux/arm64`. Follow `framework-skills/release-and-publish/SKILL.md`, including `APP_VERSION` on the image build. Hosting is separate from package release.
+Publish to npm, the MCP Registry, GitHub Releases with the `.mcpb` bundle, and GHCR for `linux/amd64` and `linux/arm64`. Follow `framework-skills/release-and-publish/SKILL.md`, including `APP_VERSION`, `BUILD_DATE` and `VCS_REF` on the image build. Hosting is separate from package release.
 
 ---
 
@@ -320,7 +332,7 @@ import { droughtService } from '@/services/drought/drought-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch

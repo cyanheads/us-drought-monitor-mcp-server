@@ -1,6 +1,6 @@
 # us-drought-monitor-mcp-server - Directory Structure
 
-Generated on: 2026-12-23 18:33:08
+Generated on: 2026-12-27 17:51:13
 
 ```text
 us-drought-monitor-mcp-server/
@@ -134,7 +134,6 @@ us-drought-monitor-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── tree.ts
 │   └── update-reference-data.ts
@@ -161,24 +160,31 @@ us-drought-monitor-mcp-server/
 │   │           ├── drought-dataframe-query.tool.ts
 │   │           ├── drought-get-current-severity.tool.ts
 │   │           ├── drought-get-timeseries.tool.ts
+│   │           ├── drought-get-weekly-summary.tool.ts
 │   │           ├── drought-get-weeks-in-drought.tool.ts
 │   │           └── drought-list-reference.tool.ts
 │   ├── services/
 │   │   ├── drought/
 │   │   │   ├── analytical-admission.ts
+│   │   │   ├── current-severity.ts
 │   │   │   ├── dataframe-service.ts
 │   │   │   ├── dates.ts
 │   │   │   ├── drought-service.ts
 │   │   │   ├── format.ts
+│   │   │   ├── geography-plan.ts
 │   │   │   ├── metadata-pages.ts
+│   │   │   ├── observation-identity.ts
+│   │   │   ├── point-severity.ts
 │   │   │   ├── producer-pagination.ts
 │   │   │   ├── query-expression.ts
 │   │   │   ├── reference-bundle.ts
 │   │   │   ├── reference-data.ts
 │   │   │   ├── reference-schema.ts
+│   │   │   ├── selector-errors.ts
 │   │   │   ├── types.ts
 │   │   │   ├── usdm-client.ts
 │   │   │   ├── usdm-transport.ts
+│   │   │   ├── weekly-summary.ts
 │   │   │   ├── workflow-format.ts
 │   │   │   └── workflow-schema.ts
 │   │   └── canvas-accessor.ts
@@ -192,20 +198,26 @@ us-drought-monitor-mcp-server/
 │   │   └── packaging-doc-entries.test.ts
 │   ├── services/
 │   │   └── drought/
+│   │       ├── acquisition.test.ts
 │   │       ├── datacanvas-contract.test.ts
 │   │       ├── datacanvas.test.ts
 │   │       ├── dates.test.ts
 │   │       ├── domain-workflows.test.ts
 │   │       ├── domain.test.ts
+│   │       ├── map-severity.test.ts
 │   │       ├── page-limits.test.ts
 │   │       ├── producer-pagination.test.ts
 │   │       ├── query-expression.test.ts
 │   │       ├── reference-acquisition.test.ts
 │   │       ├── reference-bundle.test.ts
 │   │       ├── reference-data.test.ts
+│   │       ├── reference-selectors.test.ts
 │   │       ├── reference-tool.test.ts
+│   │       ├── reference-workflows.test.ts
+│   │       ├── statistics.test.ts
 │   │       ├── usdm-client.test.ts
 │   │       ├── usdm-transport.test.ts
+│   │       ├── weekly-summary.test.ts
 │   │       ├── workflow-contracts.test.ts
 │   │       └── workflows.test.ts
 │   ├── smoke/

@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/us-drought-monitor-mcp-server</h1>
   <p><b>Query U.S. Drought Monitor severity, DSCI, population, and drought duration via MCP. STDIO or Streamable HTTP.</b>
-  <div>8 Tools (1 opt-in)</div>
+  <div>9 Tools (1 opt-in)</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.3.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/us-drought-monitor-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/us-drought-monitor-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/us-drought-monitor-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.3.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/us-drought-monitor-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/us-drought-monitor-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/us-drought-monitor-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,7 +29,7 @@
 
 ## Overview
 
-Weekly drought statistics from the [U.S. Drought Monitor](https://droughtmonitor.unl.edu/) (USDM) data services. Snapshot an area's current or dated severity, follow weekly history, rank states and counties, and count county weeks in drought across national, state, county, HUC watershed, tribal, climate-division and River Forecast Center geographies. Large results stage as tables for read-only SQL. No API key is required.
+Use the [U.S. Drought Monitor](https://droughtmonitor.unl.edu/) to check a point or area, read the authors’ weekly account, compare states and counties, and count weeks in drought. Follow weekly statistics across watersheds, tribal lands, climate divisions, operational regions and urban areas. Large results stage as tables for read-only SQL. No API key is required.
 
 The [caller guide](./skills/us-drought-monitor-guide/SKILL.md) covers interpretation and complete analytical retrieval; the server also serves it as a skill resource.
 
@@ -38,9 +38,10 @@ The [caller guide](./skills/us-drought-monitor-guide/SKILL.md) covers interpreta
 | Tool | Description |
 |:---|:---|
 | `drought_list_reference` | Browse drought categories, DSCI formulas, coverage and exact geography identifiers |
-| `drought_get_current_severity` | Current or dated snapshot with area, square miles, population, DSCI and 4/52-week DSCI change |
+| `drought_get_current_severity` | Check a point and its county, or get an area snapshot with 4- and 52-week DSCI changes |
+| `drought_get_weekly_summary` | Read a map week’s national discussion, regional accounts and outlook |
 | `drought_get_timeseries` | Weekly metrics and DSCI for explicit areas, with missing-data runs and peak summaries |
-| `drought_compare_areas` | Rank states or counties by DSCI or D2+/D3+ coverage, or by change from a baseline week |
+| `drought_compare_areas` | Rank states or counties by DSCI, any cumulative drought threshold, or change since a baseline |
 | `drought_get_weeks_in_drought` | County consecutive streaks or non-consecutive week counts at a drought category or worse |
 | `drought_dataframe_describe` | Inspect a staged canvas: tables, columns, expiry and full producer metadata |
 | `drought_dataframe_query` | Page read-only SQL over staged drought tables |
@@ -51,6 +52,8 @@ The [caller guide](./skills/us-drought-monitor-guide/SKILL.md) covers interpreta
 ### `drought_list_reference` <sub>tool</sub>
 
 - `topic`: `categories`, `dsci`, `area_types`, `coverage`, `states`, `counties`, `tribal`, `climate_divisions`, `river_forecast_centers` or `huc`; `nameContains` token filter, `state` for counties or climate divisions, `hucLevel` (2, 4, 6 or 8) required for `huc`. Optional `parentHuc` selects descendants of an existing shorter HUC at level 2, 4 or 6
+- Regional topics include `fema_regions`, `nws_regions`, `weather_forecast_offices`, `climate_hubs`, `regional_climate_centers`, `drought_early_warning_systems`, `usace_districts`, `usace_divisions` and `urban_areas`. Use the returned identifier and singular `areaType` in snapshots and series. A reference entry can lack observations for a particular week.
+- Name searches keep token matches first and add matches across punctuation and spaces at word starts. For example, `OBrien` finds O'Brien County. Blank filters are optional. Nonblank filters without searchable characters match nothing.
 - Default 25 records per page, clamped to 200; continued via `nextCursor` with unchanged filters. Explicit pages return the effective count, fewer only at exhaustion; `totalCount` counts every match
 - Records keep leading-zero identifiers, climate-state postal codes and source vintages; `bundleVersion` and topic-dependent `sourceMetadata` (source URLs and SHA-256 hashes) date the offline bundle. `provenance.sourceUrls` uses the same source selection
 
@@ -58,16 +61,27 @@ The [caller guide](./skills/us-drought-monitor-guide/SKILL.md) covers interpreta
 
 ### `drought_get_current_severity` <sub>tool</sub>
 
-- One `area` (`areaType` + `aoi`, plus `hucLevel` for HUC; `aoi` takes an exact identifier or exact state or `"County Name, ST"` name); county aliases accept `St.` and `Ste.` and omitted suffixes. `Richmond, VA` selects Richmond County and names the independent city and its FIPS. Use `Richmond City, VA` to select the city. Optional `date` defaults to the latest published map; `us` selects both CONUS and Total
+- Supply either `point` or one `area` (`areaType` + `aoi`, plus `hucLevel` for HUC; `aoi` takes an exact identifier or exact state or `"County Name, ST"` name); county aliases accept `St.` and `Ste.` and omitted suffixes. `Richmond, VA` selects Richmond County and names the independent city and its FIPS. Use `Richmond City, VA` to select the city. Optional `date` defaults to the latest published map; `us` selects both CONUS and Total
+- For a point, send WGS84 coordinates, for example `{"point":{"latitude":32.78,"longitude":-96.80},"date":"2026-12-22"}`. `pointCategory` describes the location. The accompanying percentages describe the county. `None` means the point was outside the mapped drought categories that week. A null category means the location or week could not be classified.
+- National and state snapshots link the map for the resolved Tuesday in `mapImageUrl`.
 - Each snapshot carries cumulative and categorical area percent, cumulative square miles, cumulative population (`populationStatus` `unsupported` outside US/state/county), `dsci`, and `dsciChange4Weeks` / `dsciChange52Weeks` against exactly 28 and 364 days earlier, each with an `available` / `missing` / `before_coverage` status
 - A date outside published coverage returns `found: false` with `guidance`
 - River Forecast Centers use `areaType: "river_forecast_center"` with an official code (for example `CBRFC`) or exact name (`Colorado Basin`); area percentages, square miles and DSCI are supported. Unknown RFCs fail local reference resolution
 
 ---
 
+### `drought_get_weekly_summary` <sub>tool</sub>
+
+- Omit `date` for the latest map, or specify any day in the map week. `mapDate` is the Tuesday. `releaseDate` comes from the published discussion.
+- Omit `region` for the full discussion. Region names vary by week. An unknown name returns guidance listing that week’s choices.
+- Keep the authors and disclaimer with the outlook. `historicalOutlook` identifies past reports. An unpublished week returns `found: false`.
+
+---
+
 ### `drought_get_timeseries` <sub>tool</sub>
 
 - 1–100 `areas` sharing one `areaType` and HUC level; inclusive `startDate` / `endDate`; `metric` `area_percent` (default), `area_sq_miles`, `population_percent` or `population_count` (US/state/county only); `statisticsType` `cumulative` (default) or `categorical`
+- To request all counties in a state, include `{"areaType":"county","aoi":"CA"}` in `areas`. This counts as one selector. Combine codes and individual counties freely within the county series. Overlapping requests produce one row per county and week. Connecticut expands to planning regions. Split large requests by date if the acquisition or staging budget is exceeded.
 - Rows carry the metric buckets plus `dsci`; `missingAreas`, `missingObservations` (date runs per metric and DSCI component) and per-area `summary` (every tied peak) cover the complete series
 - Supply `limit` (up to 200) for a count-based row preview. With analytics enabled, follow `staging` to read the complete table. With analytics disabled, pass `nextCursor` back as `cursor` with the same selectors and dates to continue the snapshot. `rowCount` and summaries cover the full request.
 - With `limit` omitted, rows past the inline budget stage behind a preview, with the table in `staging`; optional `canvas_id` stages into an existing canvas. Metadata remains complete inline whenever it fits. Overflow automatically retains complete rows and metadata, including zero-observation results; `metadata_pages` gives each array's total, returned count and next offset
@@ -76,8 +90,8 @@ The [caller guide](./skills/us-drought-monitor-guide/SKILL.md) covers interpreta
 
 ### `drought_compare_areas` <sub>tool</sub>
 
-- `scope` `states` or `counties` (optional `state`, else nationwide); `metric` `dsci` (default), `d2_d4` or `d3_d4`; optional `date` (default latest) and `baselineDate` to rank the change; `direction` `desc` (default) or `asc`
-- Competition ranks share ties; `excludedAreas` names each area missing its target or baseline value; `changeUnit` is `index` or `percentage_points`
+- Choose `scope` of `states` or `counties`. Filter counties with `state` or omit it for nationwide results. Choose `metric` of `dsci` (default), `d0_d4`, `d1_d4`, `d2_d4`, `d3_d4` or `d4`. `date` defaults to latest and `direction` defaults to `desc`.
+- A `baselineDate` defaults `rankBy` to `change`. Use `rankBy: "value"` to rank current conditions and still see change. A missing baseline then leaves the change null. `rankBy: "change"` requires a baseline. Ties share competition ranks. `excludedAreas` lists missing observations needed for the chosen ranking. Changes use index points or percentage points.
 - Supply `limit` for a ranking page of up to 200 rows. Follow the staged table or, when analytics is disabled, send `nextCursor` as `cursor` with the same filters. Omitting `limit` keeps the default staged preview of 20 or returns the complete ranking with analytics disabled. `comparedCount` covers the full ranking.
 
 ---
@@ -85,6 +99,7 @@ The [caller guide](./skills/us-drought-monitor-guide/SKILL.md) covers interpreta
 ### `drought_get_weeks_in_drought` <sub>tool</sub>
 
 - `startDate`, `endDate`, `minCategory` (D0–D4) and `minWeeks` required; `mode` `consecutive` (default) or `non_consecutive`; `states` or one `county`, never both, or neither for nationwide counties
+- `sort: "longest"` puts the longest streaks or highest qualifying totals first, breaking ties by FIPS then start date. The default `county` sort uses FIPS then start date. Keep the sort unchanged when paging.
 - Rows give `fips`, `county`, `state`, and either `startDate` / `endDate` / `consecutiveWeeks` or `nonConsecutiveWeeks`; a county qualifies when any part of it reaches the category or worse, and streaks are bounded by the requested window
 - Consecutive `startMayExtendEarlier` and `endMayContinue` flag boundaries touching the effective window; they express uncertainty about continuation. The Monday end is compared with the final map Tuesday plus six days. Non-consecutive rows omit these flags
 - Default 25 rows per page, clamped to 200; `nextCursor` stays valid five minutes with unchanged filters. Explicit pages return the effective count, fewer only at exhaustion. Counts are duration statistics, not program eligibility
@@ -102,6 +117,8 @@ The [caller guide](./skills/us-drought-monitor-guide/SKILL.md) covers interpreta
 ### `drought_dataframe_query` <sub>tool</sub>
 
 - `canvas_id` plus one DuckDB read expression with an optional terminal semicolon; writes, multiple statements, external reads and system catalogs are refused
+- `tableMetadata` identifies staged sources named in the query. Use `drought_dataframe_describe` to list the whole canvas. SQL diagnostics include repair suggestions where available. Use `AS` before a keyword alias, for example `COUNT(*) AS weeks`.
+- `histogram` and `histogram_values` take a static table source. Use the staged name or `main`-qualified name. Use an identifier for a three-part name. Serialized plan and execution functions are unavailable.
 - DuckDB metadata-view names such as `duckdb_tables`, `pg_class`, and `sqlite_schema` are reserved as SQL identifiers. Use different names for projected aliases, columns, and CTEs. The same names can still appear as string values.
 - A column named `current_schema` must be table-qualified (`t.current_schema`); unqualified references are refused because DuckDB can bind them as an engine-settings function
 - `limit` (default 25, clamped to 500) and `offset` up to 250,000; continue `next_offset` with identical SQL until null. Explicit pages return the effective count, fewer only at exhaustion, regardless of cell width. `SELECT * FROM <table_name> ORDER BY row_id` returns the original rows in order
@@ -120,10 +137,10 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 USDM-specific:
 
-- Fixed-origin client for the USDM data services (`usdmdataservices.unl.edu`): no key, at most 64 upstream requests and 64 MiB per call, three concurrent upstream requests, one retry that honors `Retry-After`
+- Statistics come from USDM, narratives and map links from NDMC, and point lookups from Census TIGERweb and NDMC’s map archive. Workflows share a 40-second deadline. An `upstream_timeout` includes recovery guidance. Selector errors name each failed entry and its zero-based position in a list.
 - Dates snap to the containing Tuesday–Monday map week; coverage starts 2000-01-04, and the latest map (usually published Thursday) is discovered from upstream
 - Cumulative buckets (`d1_d4` = D1 or worse) overlap; categorical buckets (`d1_only`) are exclusive. DSCI is upstream's experimental 0–500 index, never recomputed
-- Offline geography bundle: 52 states and jurisdictions, 3,230 counties (Connecticut planning regions included), 323 tribal areas, 357 climate divisions, 13 River Forecast Centers and 2,916 HUCs, refreshed by `scripts/update-reference-data.ts`
+- The offline reference bundle includes 52 states and jurisdictions, 3,230 counties and equivalents, 323 tribal areas, 357 climate divisions, 13 River Forecast Centers, 2,916 HUCs and 3,802 regional and urban records. Refresh it with `scripts/update-reference-data.ts`.
 - Staged tables live in DuckDB with a 30-minute sliding lifetime renewed by queries; canvas tokens are tenant-scoped, shareable capabilities, so treat them as credentials
 - At the four-canvas process cap, omitted-token staging reuses the tenant's most recently used service-owned canvas with a free slot (eight tables per canvas). Explicitly supplied canvases remain caller-owned; live tables are never evicted. `staging_capacity_exhausted` advises token reuse or expiry, while `staging_busy` advises waiting for active work. Producers and queries have separate pools of two active calls and eight FIFO waiters each. A full queue or a 15-second wait returns `staging_busy`. Fresh producer calls acquire a slot before fetching. Inline cursor reads use their retained snapshot directly
 - Connecticut's eight legacy county FIPS remain discoverable but are omitted from comparison populations. Their empty observation lookups explain that USDM serves Connecticut by planning region; call `drought_list_reference` with `topic: counties`, `state: CT`. Counties are never mapped onto different planning-region boundaries; `currentUsdm: false` alone is not a historical-coverage rule
@@ -131,7 +148,7 @@ USDM-specific:
 
 Agent-friendly output:
 
-- Reference records, query rows and describe columns use compact tables with JSON cells; empty cells distinguish absent optional fields from null values. Metadata, nested values and clickable URLs remain complete on both response surfaces
+- Reference records, query rows and describe columns use compact tables. An empty cell indicates an absent field. Scalar lists use JSON, source URLs use short links and nested JSON keeps complete values.
 - Positive integer page/preview limits above 200 (references, time series, comparisons, duration), 500 (SQL), or 100 (metadata) are clamped; `effectiveLimit` and `limitNotice` disclose the result. Set `DROUGHT_CLAMP_LIMITS=false` to advertise and enforce these maxima instead. Clamps emit a request log and the `drought.limit_clamps` counter. Continuation retains every record. Nonpositive and fractional limits are rejected; count ceilings do not bound response bytes
 - Date inputs advertise `YYYY-MM-DD` and validate real calendar dates; blank optional snapshot and comparison dates retain their defaults. A duration threshold beyond its window advises lowering `minWeeks` or widening the dates
 - Provenance on every response: `sourceUrls`, `retrievedAt`, the USDM `credit` line and the experimental-DSCI citation
@@ -196,7 +213,7 @@ See [`.env.example`](./.env.example) for every server setting and the common fra
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 ```sh
 git clone https://github.com/cyanheads/us-drought-monitor-mcp-server.git
@@ -240,7 +257,7 @@ To build locally, run `docker build -t us-drought-monitor-mcp-server .`. For std
 
 | Directory | Purpose |
 |:---|:---|
-| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). Eight drought and dataframe tools. |
+| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). Nine drought and dataframe tools. |
 | `src/services/drought` | USDM client, geography resolution, map-week dates, workflows, staging and rendering. |
 | `src/services/canvas-accessor.ts` | Access to the framework DataCanvas configured at startup. |
 | `src/config` | Environment loading, canvas defaults, count schemas and clamp telemetry. |
@@ -270,6 +287,6 @@ bun run test
 
 This project is licensed under the Apache 2.0 License. See the [LICENSE](./LICENSE) file for details.
 
-The U.S. Drought Monitor is jointly produced by the National Drought Mitigation Center at the University of Nebraska-Lincoln, the United States Department of Agriculture, the National Oceanic and Atmospheric Administration and the National Aeronautics and Space Administration. Map courtesy of NDMC.
+The U.S. Drought Monitor is jointly produced by the National Drought Mitigation Center at the University of Nebraska-Lincoln, the U.S. Department of Agriculture, the National Oceanic and Atmospheric Administration and NASA. Map and data courtesy of NDMC, via https://droughtmonitor.unl.edu.
 
 DSCI: Akyuz, F. A. 2017. *Drought Severity and Coverage Index*. United States Drought Monitor.
