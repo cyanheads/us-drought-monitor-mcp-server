@@ -3,14 +3,8 @@
  * @module tests/scripts/packaging-doc-entries
  */
 import { describe, expect, it } from 'vitest';
-import {
-  AGENT_DOC_ENTRY as cleanerPattern,
-  filterAgentDocEntries,
-} from '../../scripts/clean-mcpb.js';
-import {
-  checkBundleEntries,
-  AGENT_DOC_ENTRY as linterPattern,
-} from '../../scripts/lint-packaging.js';
+import { filterAgentDocEntries } from '../../scripts/clean-mcpb.js';
+import { checkBundleEntries } from '../../scripts/lint-packaging.js';
 
 const retained = [
   'skills/us-drought-monitor-guide/SKILL.md',
@@ -51,8 +45,10 @@ describe('dependency agent-doc pruning', () => {
     expect(checkBundleEntries(removed, 'bundle.mcpb')).toEqual([
       expect.stringContaining(`${removed.length} node_modules agent-doc entries`),
     ]);
-    expect(linterPattern.source).toBe(cleanerPattern.source);
-    expect(linterPattern.flags).toBe(cleanerPattern.flags);
+    expect(filterAgentDocEntries([...retained, ...removed])).toEqual(removed);
+    expect(checkBundleEntries([...retained, ...removed], 'bundle.mcpb')).toEqual([
+      expect.stringContaining(`${removed.length} node_modules agent-doc entries`),
+    ]);
   });
 
   it('bounds thread CPU across long package paths', () => {
@@ -74,17 +70,15 @@ describe('dependency agent-doc pruning', () => {
       let initialCpuUs = 0;
       for (let size = 5_000; size <= 320_000; size *= 2) {
         const path = shape(size);
-        let cleanerMatches = 0;
-        let linterMatches = 0;
+        const entries = [path];
+        let matched = 0;
         const start = process.threadCpuUsage();
-        for (let attempt = 0; attempt < 128; attempt++) {
-          if (cleanerPattern.test(path)) cleanerMatches++;
-          if (linterPattern.test(path)) linterMatches++;
-        }
+        // Each pass through the bundle uses the same filter.
+        for (let attempt = 0; attempt < 256; attempt++)
+          matched += filterAgentDocEntries(entries).length;
         const elapsed = process.threadCpuUsage(start);
         const cpuUs = elapsed.user + elapsed.system;
-        expect(cleanerMatches).toBe(matches ? 128 : 0);
-        expect(linterMatches).toBe(matches ? 128 : 0);
+        expect(matched).toBe(matches ? 256 : 0);
         expect(cpuUs).toBeLessThan(250_000);
         if (size === 5_000) initialCpuUs = cpuUs;
         if (size === 320_000) expect(cpuUs / Math.max(initialCpuUs, 1)).toBeLessThan(256);

@@ -57,14 +57,22 @@ import { fileURLToPath } from 'node:url';
  * MCP SDK's `dist/ext/skills/`, which the framework imports at startup), and a
  * segment starting with `@` always opens a two-segment scoped name, so
  * `@scope/skills` is a package, not a skills directory.
- * KEEP IN SYNC with `AGENT_DOC_ENTRY` in `scripts/lint-packaging.ts`
- * (post-bundle content check) — edit both literals together. The assertion that
- * they match lives in the mcp-ts-core repository's own test suite; `tests/` is
- * not part of the published package, so nothing enforces the pair in a server
- * these scripts were copied into.
  */
-export const AGENT_DOC_ENTRY =
-  /^node_modules\/(?:(?:(?:@[^/]+\/[^/]+|[^@/][^/]*)\/node_modules\/)*(?:@[^/]+\/[^/]+|[^@/][^/]*)\/(?:(?:framework-skills|skills|\.claude|\.agents)\/|(?:AGENTS|CLAUDE)\.md$)|.*\/SKILL\.md$)/;
+function isAgentDocEntry(entry: string): boolean {
+  if (!entry.startsWith('node_modules/')) return false;
+  if (entry.endsWith('/SKILL.md')) return true;
+  // Most runtime files cannot match. Skip the package walk even for deep dependency trees.
+  if (
+    !entry.includes('skills/') &&
+    !entry.includes('/.') &&
+    !entry.endsWith('/AGENTS.md') &&
+    !entry.endsWith('/CLAUDE.md')
+  )
+    return false;
+  return /^(?:node_modules\/(?:@[^/]+\/[^/]+|[^@/][^/]*)\/)+(?:(?:framework-skills|skills|\.claude|\.agents)\/|(?:AGENTS|CLAUDE)\.md$)/.test(
+    entry,
+  );
+}
 
 /**
  * Platform-specific native binding packages, which must not ship in a bundle.
@@ -139,7 +147,7 @@ export const BUILD_ONLY_ENTRY =
  * not part of the published package, so nothing enforces the pair in a server
  * these scripts were copied into.
  *
- * Matching is positional, as for `AGENT_DOC_ENTRY`: a `tests/` directory below
+ * Matching is positional, as for `isAgentDocEntry`: a `tests/` directory below
  * a package root can be runtime code (the `cloudflare` SDK requires
  * `resources/zero-trust/dex/tests/` when it loads), and a package named `test`
  * or `tests` is a package, not a test directory. `spec/` directories and data
@@ -152,7 +160,7 @@ export const TEST_SUITE_ENTRY =
 
 /** Filter a bundle entry listing down to the agent-doc entries to strip. */
 export function filterAgentDocEntries(entries: string[]): string[] {
-  return entries.filter((entry) => AGENT_DOC_ENTRY.test(entry));
+  return entries.filter(isAgentDocEntry);
 }
 
 /** Filter a bundle entry listing down to the native-binding entries to strip. */

@@ -114,7 +114,7 @@
  *      (`bun run build`, `bun -e`, a script, `bunx`), and no `bun install`/
  *      `bun add` once `bunfig.toml` is in the stage, since its security scanner
  *      runs as a Bun program. The non-native leg of a multi-arch `docker buildx`
- *      build runs such a stage under QEMU, where bun >= 1.4 aborts and no image
+ *      build runs such a stage under QEMU, where Bun 1.4 aborts and no image
  *      publishes for either architecture — and the image publishes last, after
  *      npm and the MCP Registry. `HEALTHCHECK`/`CMD`/`ENTRYPOINT` run at
  *      container start and never count. One error per stage, naming each
@@ -148,6 +148,14 @@
  *      and `init` fills it from git config only when the scaffolding user has
  *      a `user.name` there, so a scaffold can reach a release with `""`.
  *      Skipped when there is no `package.json` (cyanheads/mcp-ts-core#272).
+ *  19. One loaded `@opentelemetry/api` version: the copy the OpenTelemetry SDK
+ *      loads (its own nested one, else the one at the root of `node_modules`,
+ *      where it finds it once installed) must be the framework's version. A
+ *      dependency that pins an older minor, or a pin of the server's own left
+ *      behind by a framework update, puts another at the root and nests the
+ *      framework's, and then telemetry fails to start or drops what the
+ *      framework records. Skipped when neither copy is in this layout
+ *      (cyanheads/mcp-ts-core#936).
  *
  * Every check skips cleanly when its input is absent — consumers who deleted
  * `manifest.json` for an HTTP-only deploy, or who haven't built a bundle,
@@ -159,6 +167,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { filterAgentDocEntries } from './clean-mcpb.js';
 
 interface ServerJsonEnvVar {
   default?: string;
@@ -250,24 +259,6 @@ export const CRITICAL_RUNTIME_PATHS = [
   'node_modules/@cyanheads/mcp-ts-core/dist/',
   'dist/index.js',
 ];
-
-/**
- * Agent-doc entries under `node_modules/` that must not ship in a bundle: a
- * `framework-skills/` (this framework's tree), `skills/` (any other dependency
- * that vendors agent skills), `.claude/`, or `.agents/` directory, or an
- * `AGENTS.md` or `CLAUDE.md` file, at the root of an installed package
- * (`node_modules/<name>/` or `node_modules/@scope/<name>/`, at any nesting
- * depth), and a `SKILL.md` anywhere under `node_modules/`. A `skills/`
- * directory below a package root is runtime code, and `@scope/skills` is a
- * package, not a skills directory.
- * KEEP IN SYNC with `AGENT_DOC_ENTRY` in `scripts/clean-mcpb.ts` (the strip
- * step this check verifies) — edit both literals together. The assertion that
- * they match lives in the mcp-ts-core repository's own test suite; `tests/` is
- * not part of the published package, so nothing enforces the pair in a server
- * these scripts were copied into.
- */
-export const AGENT_DOC_ENTRY =
-  /^node_modules\/(?:(?:(?:@[^/]+\/[^/]+|[^@/][^/]*)\/node_modules\/)*(?:@[^/]+\/[^/]+|[^@/][^/]*)\/(?:(?:framework-skills|skills|\.claude|\.agents)\/|(?:AGENTS|CLAUDE)\.md$)|.*\/SKILL\.md$)/;
 
 /**
  * Platform-specific native binding packages that must not ship in a bundle.
@@ -496,7 +487,7 @@ export function checkBundleEntries(entries: string[], bundleLabel: string): stri
 
   const errors: string[] = [];
 
-  const agentDocs = entries.filter((entry) => AGENT_DOC_ENTRY.test(entry));
+  const agentDocs = filterAgentDocEntries(entries);
   if (agentDocs.length > 0) {
     errors.push(
       `${bundleLabel} contains ${agentDocs.length} node_modules agent-doc entries ` +
@@ -1478,7 +1469,7 @@ function copiesBunfig(args: string): boolean {
 /**
  * Check 15: a Dockerfile stage built for the target platform must not run
  * JavaScript while it builds. A multi-arch `docker buildx` build runs every
- * such stage under QEMU on the non-native leg, where bun >= 1.4 aborts, and the
+ * such stage under QEMU on the non-native leg, where Bun 1.4 aborts, and the
  * image publishes last — after npm and the MCP Registry. A stage counts as
  * running JavaScript when a `RUN` invokes `bun` for anything but
  * `install`/`add` (`bun run build`, `bun -e`, a script, `bunx`), or runs
@@ -1941,6 +1932,33 @@ async function loadSkillTreeValidator(): Promise<SkillTreeValidator> {
   return ((await import(source)) as { validateSkillTree: SkillTreeValidator }).validateSkillTree;
 }
 
+const API_PACKAGE = '@opentelemetry/api';
+
+/**
+ * Check 19: the framework and the OpenTelemetry SDK load one version of
+ * `@opentelemetry/api`, read from the installed tree under `nodeModules`. An
+ * SDK that is not installed is judged by the root copy, the one it loads when a
+ * deploy step adds it to the same lockfile.
+ */
+export function checkTelemetryApiCopies(nodeModules: string): string[] {
+  const framework = join(nodeModules, '@cyanheads', 'mcp-ts-core');
+  const versionIn = (dir: string): string | undefined => {
+    const read = tryReadJson<{ version?: string }>(join(dir, API_PACKAGE, 'package.json'));
+    return read.kind === 'ok' ? read.data.version : undefined;
+  };
+  const root = versionIn(nodeModules);
+  const own = versionIn(join(framework, 'node_modules')) ?? root;
+  const sdk = versionIn(join(nodeModules, '@opentelemetry', 'sdk-node', 'node_modules')) ?? root;
+  if (own === undefined || sdk === undefined || own === sdk) return [];
+  const manifest = tryReadJson<{ dependencies?: Record<string, string> }>(
+    join(framework, 'package.json'),
+  );
+  const range = (manifest.kind === 'ok' && manifest.data.dependencies?.[API_PACKAGE]) || `~${own}`;
+  return [
+    `node_modules holds ${API_PACKAGE} ${sdk} for the OpenTelemetry packages and ${own} for @cyanheads/mcp-ts-core, so telemetry fails to start or drops what the framework records — set "${API_PACKAGE}": "${range}" in package.json devDependencies and run bun install`,
+  ];
+}
+
 async function main(): Promise<void> {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -2120,6 +2138,9 @@ async function main(): Promise<void> {
       warnings.push(...result.warnings);
     }
   }
+
+  // ── Installed @opentelemetry/api copies (check 19) ──
+  errors.push(...checkTelemetryApiCopies(resolve('node_modules')));
 
   // ── Dockerfile build platform (check 15) ──
   const dockerfilePath = resolve('Dockerfile');
