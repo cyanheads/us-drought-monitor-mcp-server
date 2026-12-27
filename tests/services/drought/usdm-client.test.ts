@@ -57,7 +57,7 @@ describe('USDM HTTP boundary', () => {
     );
     const result = await new UsdmClient(fetcher).weeks(
       {
-        states: ['AL'],
+        selector: { state: 'AL' },
         startDate: query.startDate,
         endDate: query.endDate,
         minCategory: 'D1',
@@ -200,7 +200,7 @@ describe('USDM HTTP boundary', () => {
         );
       const result = await new UsdmClient(fetcher).weeks(
         {
-          states: ['AL'],
+          selector: { state: 'AL' },
           startDate: query.startDate,
           endDate: query.endDate,
           minCategory: 'D2',
@@ -241,7 +241,7 @@ describe('USDM HTTP boundary', () => {
       await expect(
         new UsdmClient(fetcher).weeks(
           {
-            states: ['AL'],
+            selector: { state: 'AL' },
             startDate: query.startDate,
             endDate: query.endDate,
             minCategory: 'D2',

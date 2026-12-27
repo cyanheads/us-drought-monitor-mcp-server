@@ -5,18 +5,26 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   configurationError,
-  notFound,
   serviceUnavailable,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { comparisonPreviewLimit } from '../../config/page-limits.js';
+import { type CurrentInput, currentSeverity } from './current-severity.js';
 import { AVAILABLE_FROM, addDays, calendarDate, mapDate, mapRange } from './dates.js';
-import { referenceBundle, resolveGeography, resolveState } from './reference-data.js';
+import {
+  isLegacyConnecticutCounty,
+  legacyNotice,
+  observationQueries,
+  rangeWeeks,
+  resolveAreas,
+  resolveCounty,
+  resolveStates,
+} from './geography-plan.js';
+import { referenceBundle, resolveState } from './reference-data.js';
 import {
   type Area,
   type Geography,
   type Metric,
-  type MetricObservation,
   metricUnit,
   POPULATION_INTERPRETATION,
   provenance,
@@ -27,16 +35,20 @@ import {
   type ObservationQuery,
   RequestBudget,
   type UsdmClient,
+  upstreamConcurrency,
   usdmClient,
+  type WeeksQuery,
 } from './usdm-client.js';
 import type {
+  ComparisonMetric,
   ComparisonRow,
   DateRun,
+  DurationSort,
   MetadataPages,
+  RankBy,
   StageHandle,
   WeeklyRow,
 } from './workflow-schema.js';
-import { CategoricalBucketsSchema, CumulativeBucketsSchema } from './workflow-schema.js';
 
 /** Complete producer rows cross this boundary before preview selection or staging. */
 export interface StageRequest {
@@ -65,28 +77,6 @@ export function dateRuns(dates: string[]): DateRun[] {
   return runs;
 }
 const key = (area: Area, date: string) => `${area.areaType}:${area.id}:${date}`;
-const legacyConnecticut = new Set([
-  '09001',
-  '09003',
-  '09005',
-  '09007',
-  '09009',
-  '09011',
-  '09013',
-  '09015',
-]);
-const legacyGuidance =
-  'USDM serves Connecticut by planning region, whose boundaries differ from legacy counties. Call drought_list_reference with topic: counties, state: CT and select a planning-region identifier.';
-/** Return whether an area is one of the eight legacy Connecticut county FIPS. */
-export function isLegacyConnecticutCounty(area: Area | null | undefined): boolean {
-  return area?.areaType === 'county' && legacyConnecticut.has(area.id);
-}
-function legacyNotice(areas: Area[]): string | undefined {
-  return areas.some(isLegacyConnecticutCounty) ? legacyGuidance : undefined;
-}
-function rangeWeeks(start: string, end: string): number {
-  return Math.floor((Date.parse(end) - Date.parse(start)) / 604800000) + 1;
-}
 function failLarge(component: string): never {
   throw validationError(
     'The complete dataset exceeds acquisition or cache quotas; use fewer areas or a shorter date range in the same drought tool.',
@@ -118,10 +108,18 @@ export interface CompareInput {
   date?: string | undefined;
   direction?: 'asc' | 'desc' | undefined;
   limit?: number | undefined;
-  metric?: 'dsci' | 'd2_d4' | 'd3_d4' | undefined;
+  metric?: ComparisonMetric | undefined;
+  rankBy?: RankBy | undefined;
   scope: 'states' | 'counties';
   state?: string | undefined;
 }
+function ranking(input: CompareInput): RankBy {
+  if (input.rankBy === 'change' && !input.baselineDate)
+    throw validationError('Supply baselineDate to rank by change.', { reason: 'invalid_rank_by' });
+  return input.rankBy ?? (input.baselineDate ? 'change' : 'value');
+}
+// USDM publishes buckets to hundredths. Normalize arithmetic only, before comparing ties.
+const hundredths = (value: number) => Math.round(value * 100) / 100;
 export interface WeeksInput {
   county?: string | undefined;
   cursor?: string | undefined;
@@ -130,14 +128,11 @@ export interface WeeksInput {
   minCategory: 'D0' | 'D1' | 'D2' | 'D3' | 'D4';
   minWeeks: number;
   mode?: 'consecutive' | 'non_consecutive' | undefined;
+  sort?: DurationSort | undefined;
   startDate: string;
   states?: string[] | undefined;
 }
 type LatestPublication = { date: string; expires: number; urls: string[]; retrievedAt: string };
-type ResolvedGeographies = { areas: Area[]; unbundled: Set<string>; notices: string[] };
-/** Conservative allowance above the largest captured county, HUC and climate metric rows. */
-const batchRowBytes = 320;
-const plannedResponseBytes = 8 * 1024 * 1024;
 /** Orchestrates immutable references and the fixed upstream client, without user-store writes. */
 export class DroughtService {
   private latestCache: LatestPublication | undefined;
@@ -164,7 +159,8 @@ export class DroughtService {
     private readonly now: () => Date = () => new Date(),
   ) {}
 
-  private async latest(budget: RequestBudget): Promise<string> {
+  /** Share publication discovery across requests without sharing caller cancellation. */
+  async latest(budget: RequestBudget): Promise<string> {
     budget.signal.throwIfAborted();
     if (!this.latestCache || this.latestCache.expires <= this.now().getTime()) {
       if (!this.latestFlight) {
@@ -187,10 +183,10 @@ export class DroughtService {
             .sort()
             .at(-1);
           if (!date)
-            throw serviceUnavailable(
-              'USDM has no usable latest publication; retry drought_get_current_severity later.',
-              { reason: 'publication_unavailable', retryable: true },
-            );
+            throw serviceUnavailable('USDM has no usable latest publication.', {
+              reason: 'publication_unavailable',
+              retryable: true,
+            });
           return {
             date,
             expires: this.now().getTime() + 300_000,
@@ -232,91 +228,6 @@ export class DroughtService {
     for (const url of this.latestCache.urls) budget.sourceUrls.add(url);
     return this.latestCache.date;
   }
-  private resolve(inputs: Geography[]): ResolvedGeographies {
-    if (!inputs.length || inputs.length > 100)
-      throw validationError('Supply one to 100 explicit areas.', { reason: 'invalid_area' });
-    const first = inputs[0];
-    if (
-      !first ||
-      inputs.some(
-        (area) =>
-          area.areaType !== first.areaType ||
-          (area.areaType === 'huc' && first.areaType === 'huc' && area.hucLevel !== first.hucLevel),
-      )
-    )
-      throw validationError('All areas must share their geography type and HUC level.', {
-        reason: 'invalid_area',
-      });
-    const areas = new Map<string, Area>();
-    const unbundled = new Set<string>();
-    const notices = new Set<string>();
-    for (const input of inputs) {
-      const resolution = resolveGeography(input);
-      if (resolution.notice) notices.add(resolution.notice);
-      for (const area of resolution.areas) {
-        areas.set(area.id, area);
-        if (resolution.requiresLookup) unbundled.add(area.id);
-      }
-    }
-    return {
-      areas: [...areas.values()].sort((a, b) => a.id.localeCompare(b.id)),
-      unbundled,
-      notices: [...notices],
-    };
-  }
-  private queries(
-    { areas, unbundled }: ResolvedGeographies,
-    startDate: string,
-    endDate: string,
-  ): ObservationQuery[] {
-    const first = areas[0];
-    if (!first) return [];
-    const query = (
-      selected: Area[],
-      aoi: string,
-      start = startDate,
-      end = endDate,
-    ): ObservationQuery => ({
-      areaType: first.areaType,
-      areas: selected,
-      aoi,
-      startDate: start,
-      endDate: end,
-      ...(first.hucLevel ? { hucLevel: first.hucLevel } : {}),
-    });
-    if (first.areaType === 'state' || first.areaType === 'us')
-      return [
-        query(
-          areas,
-          first.areaType === 'us' &&
-            areas.length === 2 &&
-            areas.some((area) => area.id === 'conus') &&
-            areas.some((area) => area.id === 'total')
-            ? 'us'
-            : areas.map((area) => area.id).join(','),
-        ),
-      ];
-    if (
-      first.areaType === 'tribal' ||
-      first.areaType === 'river_forecast_center' ||
-      areas.length === 1
-    )
-      return areas.map((area) => query([area], area.id));
-    const known = areas.filter((area) => !unbundled.has(area.id));
-    const queries = areas
-      .filter((area) => unbundled.has(area.id))
-      .map((area) => query([area], area.id));
-    if (!known.length) return queries;
-    const aoi = known.map((area) => area.id).join(',');
-    const windowWeeks = Math.floor(plannedResponseBytes / (known.length * batchRowBytes));
-    const weeks = rangeWeeks(startDate, endDate);
-    for (let offset = 0; offset < weeks; offset += windowWeeks) {
-      const start = addDays(startDate, offset * 7);
-      const end = addDays(startDate, (Math.min(weeks, offset + windowWeeks) - 1) * 7);
-      queries.push(query(known, aoi, start, end));
-    }
-    return queries;
-  }
   private clipped(startDate: string, endDate: string, latest: string) {
     const start = startDate < AVAILABLE_FROM ? AVAILABLE_FROM : startDate;
     const end = endDate > latest ? latest : endDate;
@@ -331,7 +242,7 @@ export class DroughtService {
 
   /** Full normalized series producer, before staging or preview selection. */
   async produceTimeseries(input: TimeseriesInput, signal: AbortSignal) {
-    const resolved = this.resolve(input.areas);
+    const resolved = resolveAreas(input.areas, 'areas');
     const { areas, notices } = resolved;
     const metric = input.metric ?? 'area_percent';
     const statisticsType = input.statisticsType ?? 'cumulative';
@@ -346,12 +257,12 @@ export class DroughtService {
     const budget = new RequestBudget(signal);
     let acquisitionStart = snapped.startDate;
     if (acquisitionStart < AVAILABLE_FROM) acquisitionStart = AVAILABLE_FROM;
-    const preliminary = this.queries(resolved, acquisitionStart, snapped.endDate);
+    const preliminary = observationQueries(resolved, acquisitionStart, snapped.endDate);
     budget.preflight(1 + preliminary.length * 2);
     const latestMapDate = await this.latest(budget);
     const effectiveRange = this.clipped(snapped.startDate, snapped.endDate, latestMapDate);
     const queries = effectiveRange
-      ? this.queries(resolved, effectiveRange.startDate, effectiveRange.endDate)
+      ? observationQueries(resolved, effectiveRange.startDate, effectiveRange.endDate)
       : [];
     budget.preflight(budget.requests + queries.length * 2);
     const parts = await budget.all(
@@ -433,8 +344,10 @@ export class DroughtService {
         ),
       };
     };
+    // One state selector can expand to hundreds of counties.
+    const byArea = Map.groupBy(rows, (row) => row.id);
     const summary = areas.map((area) => {
-      const selected = rows.filter((row) => row.id === area.id);
+      const selected = byArea.get(area.id) ?? [];
       const severity = peak(
         selected.map((row) => ({
           date: row.mapDate,
@@ -443,7 +356,7 @@ export class DroughtService {
               ? row.buckets.d3_d4
               : row.buckets.d3_only === null || row.buckets.d4_only === null
                 ? null
-                : row.buckets.d3_only + row.buckets.d4_only,
+                : hundredths(row.buckets.d3_only + row.buckets.d4_only),
         })),
       );
       return {
@@ -465,7 +378,7 @@ export class DroughtService {
       statisticsType,
       unit: metricUnit(metric),
       rowCount: rows.length,
-      missingAreas: areas.filter((area) => !rows.some((row) => row.id === area.id)),
+      missingAreas: areas.filter((area) => !byArea.has(area.id)),
       missingObservations,
       summary,
       ...(guidance ? { guidance } : {}),
@@ -495,7 +408,7 @@ export class DroughtService {
 
   /** Bind an inline cursor to all filters that affect the series or its metadata. */
   timeseriesBinding(input: TimeseriesInput): string {
-    const { areas, notices } = this.resolve(input.areas);
+    const { areas, notices } = resolveAreas(input.areas, 'areas');
     return JSON.stringify([
       areas,
       notices,
@@ -507,156 +420,13 @@ export class DroughtService {
   }
 
   /** Exact-week snapshot with authoritative 4/52-week DSCI baselines. */
-  async current(input: { area: Geography; date?: string | undefined }, signal: AbortSignal) {
-    const resolved = this.resolve([input.area]);
-    const { areas, notices } = resolved;
-    if (input.date) calendarDate(input.date);
-    const budget = new RequestBudget(signal, 7);
-    const latestMapDate = await this.latest(budget);
-    const effectiveMapDate = input.date ? mapDate(input.date) : latestMapDate;
-    const populationSupported = ['us', 'state', 'county'].includes(input.area.areaType);
-    const base = {
-      found: false,
-      requestedArea: input.area,
-      resolvedAreas: areas,
-      requestedDate: input.date || null,
-      effectiveMapDate,
-      latestMapDate,
-      availableFrom: AVAILABLE_FROM,
-    };
-    if (effectiveMapDate < AVAILABLE_FROM || effectiveMapDate > latestMapDate)
-      return {
-        ...base,
-        snapshots: [],
-        guidance: [
-          ...notices,
-          legacyNotice(areas) ??
-            `Published maps span ${AVAILABLE_FROM} through ${latestMapDate}; call drought_list_reference with topic coverage.`,
-        ].join(' '),
-        provenance: this.source(budget, populationSupported),
-      };
-    const queries = this.queries(resolved, effectiveMapDate, effectiveMapDate);
-    budget.preflight(budget.requests + queries.length * (populationSupported ? 5 : 4));
-    let baselineStart = addDays(effectiveMapDate, -364);
-    if (baselineStart < AVAILABLE_FROM) baselineStart = AVAILABLE_FROM;
-    const components = await budget.all(
-      queries.map(async (query) => {
-        const [cumulative, categorical, miles, population, dsci] = await budget.all([
-          this.client.metric(
-            { ...query, metric: 'area_percent', statisticsType: 'cumulative' },
-            budget,
-          ),
-          this.client.metric(
-            { ...query, metric: 'area_percent', statisticsType: 'categorical' },
-            budget,
-          ),
-          this.client.metric(
-            { ...query, metric: 'area_sq_miles', statisticsType: 'cumulative' },
-            budget,
-          ),
-          populationSupported
-            ? this.client.metric(
-                { ...query, metric: 'population_count', statisticsType: 'cumulative' },
-                budget,
-              )
-            : Promise.resolve([] as MetricObservation[]),
-          this.client.dsci(
-            {
-              ...query,
-              startDate: baselineStart,
-            },
-            budget,
-          ),
-        ]);
-        return { cumulative, categorical, miles, population, dsci };
-      }),
-    );
-    const missing: string[] = [];
-    const snapshots = areas.flatMap((area) => {
-      const match = (name: 'cumulative' | 'categorical' | 'miles' | 'population') =>
-        components
-          .flatMap((part) => part[name])
-          .find((row) => row.id === area.id && row.mapDate === effectiveMapDate);
-      const cumulative = match('cumulative');
-      const categorical = match('categorical');
-      const miles = match('miles');
-      for (const [name, row] of [
-        ['areaPercentCumulative', cumulative],
-        ['areaPercentCategorical', categorical],
-        ['areaSqMilesCumulative', miles],
-      ] as const)
-        if (!row) missing.push(`${area.id}: ${name}`);
-      if (!cumulative || !categorical || !miles) return [];
-      const dsciRows = components.flatMap((part) => part.dsci);
-      const dsci =
-        dsciRows.find((row) => row.id === area.id && row.mapDate === effectiveMapDate)?.dsci ??
-        null;
-      const population = match('population');
-      const delta = (days: number) => {
-        const baselineMapDate = addDays(effectiveMapDate, -days);
-        const baselineDsci =
-          baselineMapDate < AVAILABLE_FROM
-            ? null
-            : (dsciRows.find((row) => row.id === area.id && row.mapDate === baselineMapDate)
-                ?.dsci ?? null);
-        return {
-          baselineMapDate,
-          baselineDsci,
-          delta: dsci !== null && baselineDsci !== null ? dsci - baselineDsci : null,
-          status:
-            baselineMapDate < AVAILABLE_FROM
-              ? ('before_coverage' as const)
-              : dsci === null || baselineDsci === null
-                ? ('missing' as const)
-                : ('available' as const),
-        };
-      };
-      return [
-        {
-          ...area,
-          mapDate: effectiveMapDate,
-          validStart: effectiveMapDate,
-          validEnd: addDays(effectiveMapDate, 6),
-          areaPercentCumulative: CumulativeBucketsSchema.parse(cumulative.buckets),
-          areaPercentCategorical: CategoricalBucketsSchema.parse(categorical.buckets),
-          areaSqMilesCumulative: CumulativeBucketsSchema.parse(miles.buckets),
-          populationCountCumulative: population
-            ? CumulativeBucketsSchema.parse(population.buckets)
-            : null,
-          populationStatus: !populationSupported
-            ? ('unsupported' as const)
-            : population
-              ? ('available' as const)
-              : ('missing' as const),
-          dsci,
-          dsciStatus: dsci === null ? ('missing' as const) : ('available' as const),
-          dsciChange4Weeks: delta(28),
-          dsciChange52Weeks: delta(364),
-        },
-      ];
-    });
-    return {
-      ...base,
-      found: snapshots.length > 0,
-      snapshots,
-      guidance:
-        [
-          ...notices,
-          legacyNotice(areas) ??
-            (missing.length
-              ? `Missing required observations: ${missing.join('; ')}. Missing data does not mean no drought; call drought_list_reference for the geography type.`
-              : snapshots.length
-                ? null
-                : 'No snapshot observations are available for this geography and week; call drought_list_reference for the geography type.'),
-        ]
-          .filter(Boolean)
-          .join(' ') || null,
-      provenance: this.source(budget, populationSupported),
-    };
+  current(input: CurrentInput, signal: AbortSignal) {
+    return currentSeverity(input, signal, this.client, (budget) => this.latest(budget));
   }
 
   /** Produce the entire comparable population before any top-limit preview. */
   async produceComparison(input: CompareInput, signal: AbortSignal) {
+    const rankBy = ranking(input);
     if (input.scope === 'states' && input.state)
       throw validationError('state is valid only for county scope.', { reason: 'invalid_area' });
     const state = input.state ? resolveState(input.state).state : undefined;
@@ -665,11 +435,7 @@ export class DroughtService {
       .filter((value): value is string => !!value && (!state || value === state));
     const areas: Area[] = (
       input.scope === 'states' ? referenceBundle.states : referenceBundle.counties
-    ).filter(
-      (area) =>
-        (!state || area.state === state) &&
-        !(area.areaType === 'county' && legacyConnecticut.has(area.id)),
-    );
+    ).filter((area) => (!state || area.state === state) && !isLegacyConnecticutCounty(area));
     if (input.date) calendarDate(input.date);
     if (input.baselineDate) calendarDate(input.baselineDate);
     if (input.date && input.baselineDate && input.baselineDate > input.date)
@@ -696,28 +462,23 @@ export class DroughtService {
         startDate: date,
         endDate: date,
       };
-      const rows =
-        metric === 'dsci'
-          ? await this.client.dsci(query, budget)
-          : await this.client.metric(
-              { ...query, metric: 'area_percent', statisticsType: 'cumulative' },
-              budget,
-            );
+      if (metric === 'dsci') {
+        const rows = await this.client.dsci(query, budget);
+        return new Map(rows.map((row) => [row.id, row.dsci]));
+      }
+      const rows = await this.client.metric(
+        { ...query, metric: 'area_percent', statisticsType: 'cumulative' },
+        budget,
+      );
       return new Map(
-        rows.map((row) => [
-          row.id,
-          'dsci' in row
-            ? row.dsci
-            : 'd2_d4' in row.buckets
-              ? row.buckets[metric === 'd2_d4' ? 'd2_d4' : 'd3_d4']
-              : null,
-        ]),
+        rows.map(({ id, buckets }) => [id, 'd0_d4' in buckets ? buckets[metric] : null]),
       );
     };
     const publishedDates =
       targetMapDate >= AVAILABLE_FROM &&
       targetMapDate <= latestMapDate &&
-      (baselineMapDate === null ||
+      (rankBy === 'value' ||
+        baselineMapDate === null ||
         (baselineMapDate >= AVAILABLE_FROM && baselineMapDate <= latestMapDate));
     const [target, baseline] = publishedDates
       ? await budget.all([
@@ -732,22 +493,24 @@ export class DroughtService {
     for (const area of publishedDates ? areas : []) {
       const targetValue = target.get(area.id) ?? null;
       const baselineValue = baseline.get(area.id) ?? null;
-      const missing: ('target' | 'baseline')[] = [];
-      if (targetValue === null) missing.push('target');
-      if (baselineMapDate && baselineValue === null) missing.push('baseline');
-      if (missing.length) {
+      const difference =
+        targetValue === null || baselineValue === null ? null : targetValue - baselineValue;
+      const change = difference === null || metric === 'dsci' ? difference : hundredths(difference);
+      const rankedValue = rankBy === 'value' ? targetValue : change;
+      if (targetValue === null || rankedValue === null) {
+        const missing: ('target' | 'baseline')[] = [];
+        if (targetValue === null) missing.push('target');
+        if (baselineMapDate && baselineValue === null) missing.push('baseline');
         excludedAreas.push({ area, missing });
         continue;
       }
-      if (targetValue === null) continue;
-      const change = baselineValue === null ? null : targetValue - baselineValue;
       rows.push({
         ...area,
         row_id: 0,
         targetValue,
         baselineValue,
         change,
-        rankedValue: baselineMapDate ? (change as number) : targetValue,
+        rankedValue,
         rank: 0,
       });
     }
@@ -768,6 +531,7 @@ export class DroughtService {
       state: state ?? null,
       includedStates,
       metric,
+      rankBy,
       unit: metric === 'dsci' ? ('index' as const) : ('percent' as const),
       changeUnit: metric === 'dsci' ? ('index' as const) : ('percentage_points' as const),
       targetMapDate,
@@ -808,36 +572,17 @@ export class DroughtService {
       input.date ? mapDate(input.date) : null,
       input.baselineDate ? mapDate(input.baselineDate) : null,
       input.metric ?? 'dsci',
+      ranking(input),
       input.direction ?? 'desc',
     ]);
   }
 
   private async fetchWeeks(
     input: WeeksInput,
-    resolvedCounty: Area | undefined,
+    county: (Area & { state: string }) | undefined,
+    states: string[],
     signal: AbortSignal,
   ) {
-    if (input.states?.length && input.county)
-      throw validationError('Supply states or county, never both.', { reason: 'invalid_area' });
-    const countyState =
-      resolvedCounty?.state ??
-      referenceBundle.states.find((area) => area.id === resolvedCounty?.id.slice(0, 2))?.state;
-    const county =
-      resolvedCounty && countyState ? { ...resolvedCounty, state: countyState } : resolvedCounty;
-    if (county && !county.state)
-      throw notFound(
-        'County state cannot be resolved; use a supported county identifier from drought_list_reference.',
-        { reason: 'unknown_area' },
-      );
-    const states = [
-      ...new Set(
-        county
-          ? [county.state as string]
-          : input.states?.length
-            ? input.states.map((state) => resolveState(state).state as string)
-            : referenceBundle.states.map((state) => state.state as string),
-      ),
-    ].sort();
     const snapped = mapRange(input.startDate, input.endDate);
     if (input.minWeeks > rangeWeeks(snapped.startDate, snapped.endDate))
       throw validationError(
@@ -846,38 +591,52 @@ export class DroughtService {
           reason: 'invalid_date_range',
         },
       );
-    const budget = new RequestBudget(signal, 1 + states.length);
+    const mode = input.mode ?? 'consecutive';
+    const sort = input.sort ?? 'county';
+    const selectors: WeeksQuery['selector'][] = county
+      ? [{ state: county.state, county: county.id }]
+      : !input.states?.length && mode === 'non_consecutive'
+        ? [{ nationwide: true }]
+        : states.map((state) => ({ state }));
+    const budget = new RequestBudget(signal, 1 + selectors.length);
     const latestMapDate = await this.latest(budget);
     const effectiveRange = this.clipped(snapped.startDate, snapped.endDate, latestMapDate);
-    const mode = input.mode ?? 'consecutive';
-    const rows =
+    const rows: WeeksObservation[] = [];
+    if (
       effectiveRange &&
       input.minWeeks <= rangeWeeks(effectiveRange.startDate, effectiveRange.endDate)
-        ? (
-            await budget.all(
-              states.map((state) =>
-                this.client.weeks(
-                  {
-                    states: [state],
-                    ...effectiveRange,
-                    minCategory: input.minCategory,
-                    minWeeks: input.minWeeks,
-                    mode,
-                  },
-                  budget,
-                ),
-              ),
-            )
-          ).flat()
-        : [];
-    const filtered = rows
-      .filter((row) => !county || row.fips === county.id)
-      .sort(
-        (a, b) =>
-          a.fips.localeCompare(b.fips) || (a.startDate ?? '').localeCompare(b.startDate ?? ''),
+    ) {
+      // Keep the global queue open to other workflows as states finish.
+      const pending = selectors.values();
+      const worker = async () => {
+        for (const selector of pending) {
+          const part = await this.client.weeks(
+            {
+              selector,
+              ...effectiveRange,
+              minCategory: input.minCategory,
+              minWeeks: input.minWeeks,
+              mode,
+            },
+            budget,
+          );
+          for (const row of part) rows.push(row);
+        }
+      };
+      await budget.all(
+        Array.from({ length: Math.min(upstreamConcurrency, selectors.length) }, worker),
       );
+    }
+    const weeks = (row: WeeksObservation) => row.consecutiveWeeks ?? row.nonConsecutiveWeeks;
+    rows.sort(
+      (a, b) =>
+        (sort === 'longest' ? weeks(b) - weeks(a) : 0) ||
+        a.fips.localeCompare(b.fips) ||
+        (a.startDate ?? '').localeCompare(b.startDate ?? ''),
+    );
     const metadata = {
       mode,
+      sort,
       minCategory: input.minCategory,
       minWeeks: input.minWeeks,
       thresholdRule: 'any_area_at_or_above' as const,
@@ -886,28 +645,34 @@ export class DroughtService {
       requestedRange: { startDate: input.startDate, endDate: input.endDate },
       effectiveRange,
       latestMapDate,
-      totalCount: filtered.length,
+      totalCount: rows.length,
       ...(county && legacyNotice([county]) ? { guidance: legacyNotice([county]) } : {}),
       provenance: this.source(budget),
     };
-    return { metadata, rows: filtered };
+    return { metadata, rows };
   }
   /** Immutable five-minute query-bound paging; cursors never refresh publication windows. */
   async weeks(input: WeeksInput, signal: AbortSignal) {
-    const requestedCounty = input.county
-      ? resolveGeography({ areaType: 'county', aoi: input.county })
-      : undefined;
+    if (input.states?.length && input.county)
+      throw validationError('Supply states or county, never both.', { reason: 'invalid_area' });
+    const requestedCounty = input.county ? resolveCounty(input.county) : undefined;
     const county = requestedCounty?.areas[0];
+    const selected = input.states?.length ? resolveStates(input.states) : undefined;
+    const states = county
+      ? [county.state]
+      : [
+          ...new Set((selected ?? referenceBundle.states).map((area) => area.state as string)),
+        ].sort();
     const binding = createHash('sha256')
       .update(
         JSON.stringify({
-          ...input,
-          cursor: undefined,
-          limit: undefined,
+          startDate: input.startDate,
+          endDate: input.endDate,
+          minCategory: input.minCategory,
+          minWeeks: input.minWeeks,
           mode: input.mode ?? 'consecutive',
-          states: input.states
-            ? [...new Set(input.states.map((state) => resolveState(state).id))].sort()
-            : undefined,
+          sort: input.sort ?? 'county',
+          states: selected ? states : undefined,
           county: county?.id,
         }),
       )
@@ -951,7 +716,7 @@ export class DroughtService {
         );
       }
     } else {
-      const result = await this.fetchWeeks(input, county, signal);
+      const result = await this.fetchWeeks(input, county, states, signal);
       const bytes = Buffer.byteLength(JSON.stringify(result));
       if (bytes > 64 * 1024 * 1024) failLarge('weeks_cache');
       while (

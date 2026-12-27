@@ -3,7 +3,7 @@
  * @module services/drought/reference-schema
  */
 import { z } from '@cyanheads/mcp-ts-core';
-import { AreaSchema } from './types.js';
+import { AreaSchema, RegionalTypeSchema } from './types.js';
 
 /** Geography record with source-vintage information. */
 export const GeographyRecordSchema = AreaSchema.extend({
@@ -37,6 +37,14 @@ export const ReferenceBundleSchema = z.object({
   climateDivisions: z.array(GeographyRecordSchema),
   riverForecastCenters: z.array(GeographyRecordSchema),
   huc: z.array(GeographyRecordSchema),
+  regions: z.record(
+    RegionalTypeSchema,
+    z.object({
+      sourceVintage: z.string().min(1),
+      names: z.record(z.string().min(1), z.string().min(1)),
+      observationAliases: z.record(z.string().min(1), z.string().min(1)),
+    }),
+  ),
 });
 /** Reference topic selector. */
 export const ReferenceTopicSchema = z.enum([
@@ -50,6 +58,15 @@ export const ReferenceTopicSchema = z.enum([
   'climate_divisions',
   'river_forecast_centers',
   'huc',
+  'fema_regions',
+  'nws_regions',
+  'weather_forecast_offices',
+  'climate_hubs',
+  'regional_climate_centers',
+  'drought_early_warning_systems',
+  'usace_districts',
+  'usace_divisions',
+  'urban_areas',
 ]);
 /** Declared informational reference records. */
 export const InformationRecordSchema = z

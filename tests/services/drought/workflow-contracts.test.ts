@@ -79,17 +79,9 @@ function tableRows(html: string): Record<string, unknown>[] {
       if (!cell.trim()) continue;
       const name = columns[index];
       if (typeof name !== 'string') throw new Error('Expected exact string column name');
-      record[name] = scalar(cell);
-      const urls = (value: unknown): string[] =>
-        typeof value === 'string' && /^https:\/\/[^\s<>]+$/.test(value)
-          ? [value]
-          : value !== null && typeof value === 'object'
-            ? Object.values(value).flatMap(urls)
-            : [];
-      const targets = [...cell.matchAll(/<a href="([^"]*)"/g)].map((match) =>
-        decodeURI(decodeHtml(match[1] ?? '')),
-      );
-      expect(targets).toEqual(urls(record[name]).map((url) => decodeURI(url)));
+      const target = /<(?:a href|img src)="([^"]*)"/.exec(cell)?.[1];
+      record[name] = target === undefined ? scalar(cell) : decodeURI(decodeHtml(target));
+      if (target !== undefined) expect(cell).not.toContain('<code>');
     }
     return record;
   });
@@ -600,16 +592,44 @@ describe('drought public consumption paths', () => {
       expect(text(result)).toContain(recovery);
     }
   });
-  it('mirrors publication and malformed-upstream failures without inventing successful output', async () => {
-    const empty = await tools(() => []);
-    const publication = await runToolContract(empty.current, { area });
-    expect(publication.structuredContent).toMatchObject({
-      error: {
-        data: { reason: 'publication_unavailable', recovery: { hint: expect.any(String) } },
-      },
-    });
-    expect(text(publication)).toContain('publication_unavailable');
-    vi.resetModules();
+  it('keeps publication recovery on each caller when latest is unavailable', async () => {
+    const definitions = await tools(() => []);
+    const results = [
+      ['drought_get_current_severity', await runToolContract(definitions.current, { area })],
+      [
+        'drought_get_timeseries',
+        await runToolContract(definitions.timeseries, { areas: [area], ...range }),
+      ],
+      ['drought_compare_areas', await runToolContract(definitions.compare, { scope: 'states' })],
+      [
+        'drought_get_weeks_in_drought',
+        await runToolContract(definitions.weeks, {
+          ...range,
+          states: ['AL'],
+          minCategory: 'D1',
+          minWeeks: 1,
+        }),
+      ],
+    ] as const;
+    for (const [name, result] of results) {
+      const retry = `Retry ${name} later`;
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'publication_unavailable',
+            retryable: true,
+            recovery: { hint: expect.stringContaining(retry) },
+          },
+        },
+      });
+      expect(text(result)).toContain('publication_unavailable');
+      expect(text(result)).toContain(retry);
+      expect(text(result)).toContain('drought_list_reference');
+      if (name !== 'drought_get_current_severity')
+        expect(JSON.stringify(result)).not.toContain('drought_get_current_severity');
+    }
+  });
+  it('mirrors malformed-upstream failures without inventing successful output', async () => {
     const broken = await tools((url) =>
       url.pathname === '/api/USStatistics/GetDSCI'
         ? [{ mapDate: latest, name: 'CONUS', dsci: 1 }]
@@ -687,16 +707,44 @@ describe('drought public consumption paths', () => {
 });
 
 describe('exact Markdown value recovery', () => {
+  it('prints one URL per field and scalar arrays in one exact JSON block', () => {
+    const url = 'https://example.org/first?a=1&b=2';
+    const states = ['AL', 'A\r\nB', '```', '|', null, 0, false];
+    const markdown = renderFields({
+      states,
+      source: url,
+      records: [{ url }],
+      tableMetadata: [{ name: 'first', provenance: { sourceUrls: [url] } }],
+    });
+    expect(markdown.match(/https:\/\/example.org/g)).toHaveLength(3);
+    expect(markdown).toContain('[Source 1](<');
+    expect(markdown).toContain('tableMetadata[0].provenance.sourceUrls');
+    expect(markdown).toContain(JSON.stringify(states));
+    expect(markdown).not.toContain('states[0]');
+    expect(parse(markdown).values).toContainEqual(states);
+    expect(tableRows(markdownHtml(markdown))).toEqual([{ url }]);
+  });
+  it('uses the units of the ranked quantity', () => {
+    for (const [rankBy, unit] of [
+      ['change', 'percentage_points'],
+      ['value', 'percent'],
+    ]) {
+      const rendered = renderWorkflow({
+        rankBy,
+        unit: 'percent',
+        changeUnit: 'percentage_points',
+        rows: [{ rankedValue: 1 }],
+      });
+      expect(rendered).toContain(`"rankedValue" \` (${unit})`);
+    }
+  });
   it.each([
     'https://example.org/a\\?x=1',
     'https://example.org/a\\|[b]?x=`tick`&y=[c]',
     'https://example.org/a?x=&copy;',
-  ])('preserves JSON values and decoded link targets for %s', (url) => {
+  ])('preserves URL fields through decoded link targets for %s', (url) => {
     const html = markdownHtml(renderFields({ rows: [{ url }], source: url }));
-    const values = [...html.matchAll(/<code>([\s\S]*?)<\/code>/g)].map((match) =>
-      JSON.parse(decodeHtml(match[1] ?? '')),
-    );
-    expect(values).toContain(url);
+    expect(tableRows(html)).toEqual([{ url }]);
     const targets = [...html.matchAll(/<a href="([^"]*)"/g)].map((match) =>
       decodeURI(decodeHtml(match[1] ?? '')),
     );
@@ -729,7 +777,7 @@ describe('exact Markdown value recovery', () => {
     const workflow = markdownHtml(renderWorkflow({ rows: [{ dsci: 0 }] }));
     expect(workflow).toContain('<code>&quot;dsci&quot;</code> (index)');
   });
-  it('round-trips compact nested describe metadata and paged items with ordered links', () => {
+  it('round-trips URLs inside nested JSON and keeps ordered provenance links', () => {
     const sources = ['https://example.org/a?x=1&y=2', 'https://example.org/a\\|[b]?x=`tick`'];
     const items = [
       { id: 'first', nested: { runs: [{ sources, note: 'x|\r\n`' }] }, value: null },

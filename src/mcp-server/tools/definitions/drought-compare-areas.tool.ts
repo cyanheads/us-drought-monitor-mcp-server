@@ -17,9 +17,11 @@ import { pageProducer } from '../../../services/drought/producer-pagination.js';
 import { AreaSchema, ProvenanceSchema } from '../../../services/drought/types.js';
 import { renderWorkflow } from '../../../services/drought/workflow-format.js';
 import {
+  ComparisonMetricSchema,
   ComparisonRowSchema,
   ProducerCursorSchema,
   producerPageFields,
+  RankBySchema,
   StageHandleSchema,
 } from '../../../services/drought/workflow-schema.js';
 
@@ -36,10 +38,12 @@ const shared = {
     .regex(/^(?:|\d{4}-\d{2}-\d{2})$/)
     .optional()
     .describe('Optional exact baseline date, no later than target.'),
-  metric: z
-    .enum(['dsci', 'd2_d4', 'd3_d4'])
-    .default('dsci')
-    .describe('Experimental DSCI or cumulative area percentage.'),
+  metric: ComparisonMetricSchema.default('dsci').describe(
+    'Experimental DSCI or the percentage of area at or above a severity threshold, including D4 alone.',
+  ),
+  rankBy: RankBySchema.optional().describe(
+    'Rank by target value or change from baselineDate. Defaults to change with a baseline and value otherwise.',
+  ),
   direction: z
     .enum(['asc', 'desc'])
     .default('desc')
@@ -57,7 +61,7 @@ const shared = {
 export const droughtCompareAreasTool = tool('drought_compare_areas', {
   title: 'Compare drought severity across areas',
   description:
-    'Rank all supported states, or counties within an optional state, on one published map. Omit state for nationwide supported counties. With baselineDate, rank target minus exact baseline; missing sides are excluded explicitly. Equal values share competition rank. Supply limit for an exact first page and continue in the staged table, or pass nextCursor with the same filters when analytics is disabled. Without a limit or cursor, disabled analytics returns complete rankings within acquisition limits.',
+    'Rank all supported states, or counties within an optional state, on one published map. Omit state for nationwide supported counties. Missing targets are excluded. With baselineDate, rank by change unless rankBy is value. A missing baseline leaves change null and excludes the area only from change rankings. Equal values share competition rank. Supply limit for an exact first page and continue in the staged table, or pass nextCursor with the same filters when analytics is disabled. Without a limit or cursor, disabled analytics returns complete rankings within acquisition limits.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.discriminatedUnion('scope', [
     z.object({ scope: z.literal('states').describe('All supported states.'), ...shared }).strict(),
@@ -77,7 +81,8 @@ export const droughtCompareAreasTool = tool('drought_compare_areas', {
     scope: z.enum(['states', 'counties']).describe('Compared geography scope.'),
     state: z.string().nullable().describe('Resolved county state or null.'),
     includedStates: z.array(z.string()).describe('Actual supported included state postal codes.'),
-    metric: z.enum(['dsci', 'd2_d4', 'd3_d4']).describe('Compared severity measure.'),
+    metric: ComparisonMetricSchema.describe('Compared severity measure.'),
+    rankBy: RankBySchema.describe('Resolved ranking quantity.'),
     unit: z.enum(['index', 'percent']).describe('Severity unit.'),
     changeUnit: z.enum(['index', 'percentage_points']).describe('Difference unit.'),
     targetMapDate: z.string().describe('Exact target Tuesday.'),
@@ -114,6 +119,21 @@ export const droughtCompareAreasTool = tool('drought_compare_areas', {
       .describe('Complete comparable population before preview selection.'),
   },
   errors: [
+    {
+      reason: 'invalid_rank_by',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Ranking by change requires a baseline date.',
+      recovery: 'Supply baselineDate or use rankBy value to rank by target severity.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'upstream_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      when: 'USDM acquisition exceeds the 40-second workflow deadline.',
+      recovery: 'Retry drought_compare_areas after a short wait.',
+      retryable: true,
+      thrownBy: 'service',
+    },
     {
       reason: 'invalid_cursor',
       code: JsonRpcErrorCode.ValidationError,
@@ -172,7 +192,7 @@ export const droughtCompareAreasTool = tool('drought_compare_areas', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'No latest publication is available.',
       recovery:
-        'Retry drought_get_current_severity later; call drought_list_reference with topic coverage for the publication schedule.',
+        'Retry drought_compare_areas later. Call drought_list_reference with topic coverage for the publication schedule.',
       retryable: true,
       thrownBy: 'service',
     },

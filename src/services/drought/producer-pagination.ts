@@ -103,7 +103,7 @@ export async function pageProducer<K extends Kind>(
     try {
       binding = bind();
     } catch (error) {
-      if (error instanceof McpError) invalidCursor();
+      if (error instanceof McpError && !Array.isArray(error.data?.failures)) invalidCursor();
       throw error;
     }
     if (binding !== snapshot.binding) invalidCursor();

@@ -22,14 +22,14 @@ export const droughtListReferenceTool = tool('drought_list_reference', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   input: z.object({
     topic: ReferenceTopicSchema.describe(
-      'Reference family to browse; river_forecast_centers provides official RFC codes and names.',
+      'Reference family to browse. Use area_types for selector formats and supported metrics.',
     ),
     nameContains: z
       .string()
       .max(200)
       .optional()
       .describe(
-        'All normalized tokens must appear in the reference name. County filters recognize St./Ste. as Saint/Sainte.',
+        'Names containing all normalized tokens come first, followed by matches starting at a word boundary that ignore separators. County filters recognize St./Ste. as Saint/Sainte. Blank means all names. A nonblank value with no normalized letters or digits matches none.',
       ),
     state: z
       .string()
@@ -82,7 +82,7 @@ export const droughtListReferenceTool = tool('drought_list_reference', {
     {
       reason: 'unknown_area',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The county state filter cannot resolve.',
+      when: 'The state filter for counties or climate divisions cannot resolve.',
       recovery: 'Call drought_list_reference for states to find a supported identifier.',
       thrownBy: 'service',
     },

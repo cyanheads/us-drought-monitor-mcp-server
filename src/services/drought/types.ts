@@ -4,6 +4,20 @@
  */
 import { z } from '@cyanheads/mcp-ts-core';
 
+/** USDM families identified by a bundled label on both observation endpoints. */
+export const RegionalTypeSchema = z.enum([
+  'fema_region',
+  'nws_region',
+  'weather_forecast_office',
+  'climate_hub',
+  'regional_climate_center',
+  'drought_early_warning_system',
+  'usace_district',
+  'usace_division',
+  'urban_area',
+]);
+export type RegionalType = z.infer<typeof RegionalTypeSchema>;
+
 /** Supported geography families. */
 export const AreaTypeSchema = z.enum([
   'us',
@@ -13,6 +27,7 @@ export const AreaTypeSchema = z.enum([
   'tribal',
   'climate_division',
   'river_forecast_center',
+  ...RegionalTypeSchema.options,
 ]);
 /** Supported HUC widths. */
 export const HucLevelSchema = z.union([z.literal(2), z.literal(4), z.literal(6), z.literal(8)]);
@@ -21,11 +36,15 @@ const aoi = z
   .min(1)
   .max(200)
   .describe(
-    'Exact geography identifier or state name. County or independent-city names require a state. Exact names win; a shared bare name selects the county with a notice. St./Ste. aliases are accepted for counties.',
+    'Exact geography identifier or supported name. County names require a state and accept St./Ste. Exact names win before spacing and apostrophe variants. A shared bare name selects the county with a notice.',
   );
 /** Strict geography input, requiring level only for HUC. */
 export const GeographySchema = z
   .discriminatedUnion('areaType', [
+    z
+      .object({ areaType: RegionalTypeSchema.describe('Regional or urban geography.'), aoi })
+      .strict()
+      .describe('Bundled identifier or exact reference name. FEMA also accepts Roman numerals.'),
     z
       .object({ areaType: z.literal('us').describe('National geography.'), aoi })
       .strict()
@@ -37,7 +56,9 @@ export const GeographySchema = z
     z
       .object({ areaType: z.literal('county').describe('County geography.'), aoi })
       .strict()
-      .describe('Exact county selector.'),
+      .describe(
+        'Exact county selector. In time series only, a state postal code selects all its counties except legacy Connecticut counties.',
+      ),
     z
       .object({ areaType: z.literal('tribal').describe('Tribal geography.'), aoi })
       .strict()
@@ -141,16 +162,31 @@ export type WeeksObservation = {
   fips: string;
   county: string;
   state: string;
-  startDate?: string;
-  endDate?: string;
-  consecutiveWeeks?: number;
-  startMayExtendEarlier?: boolean;
-  endMayContinue?: boolean;
-  nonConsecutiveWeeks?: number;
-};
-/** Exact USDM attribution. */
-export const CREDIT =
-  'The U.S. Drought Monitor is jointly produced by the National Drought Mitigation Center at the University of Nebraska-Lincoln, the United States Department of Agriculture, the National Oceanic and Atmospheric Administration and the National Aeronautics and Space Administration. Map courtesy of NDMC.';
+} & (
+  | {
+      startDate: string;
+      endDate: string;
+      consecutiveWeeks: number;
+      startMayExtendEarlier: boolean;
+      endMayContinue: boolean;
+      nonConsecutiveWeeks?: never;
+    }
+  | {
+      nonConsecutiveWeeks: number;
+      consecutiveWeeks?: never;
+      startDate?: never;
+      endDate?: never;
+      startMayExtendEarlier?: never;
+      endMayContinue?: never;
+    }
+);
+function attribution(subject: 'Data' | 'Map') {
+  return `The U.S. Drought Monitor is jointly produced by the National Drought Mitigation Center at the University of Nebraska-Lincoln, the U.S. Department of Agriculture, the National Oceanic and Atmospheric Administration and NASA. ${subject} courtesy of NDMC, via https://droughtmonitor.unl.edu.`;
+}
+/** USDM attribution for statistical data. */
+export const CREDIT = attribution('Data');
+/** USDM attribution when displaying a map image. */
+export const MAP_CREDIT = attribution('Map');
 /** Experimental DSCI citation. */
 export const DSCI_CITATION =
   'Akyuz, F. A. 2017. Drought Severity and Coverage Index. United States Drought Monitor.';

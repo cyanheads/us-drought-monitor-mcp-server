@@ -48,7 +48,42 @@ function fixture(reply: (url: URL) => unknown[] = () => []) {
 afterEach(() => vi.useRealTimers());
 
 describe('canonical acquisition plans', () => {
-  it('acquires every nationwide state once and preserves complete paging', async () => {
+  it('requests one nationwide total with an explicit blank selector', async () => {
+    const rows = [
+      { fips: '09110', county: 'Capitol Planning Region', state: 'CT', nonConsecutiveWeeks: 1 },
+      { fips: '01001', county: 'Autauga County', state: 'AL', nonConsecutiveWeeks: 2 },
+    ];
+    const { service, fetcher } = fixture((url) =>
+      url.searchParams.get('aoi') === ''
+        ? rows
+        : rows.filter((row) => row.state === url.searchParams.get('aoi')),
+    );
+    const input = {
+      startDate: '2024-02-27',
+      endDate: '2024-04-01',
+      minCategory: 'D0',
+      minWeeks: 1,
+      mode: 'non_consecutive',
+      sort: 'longest',
+    } as const;
+    const first = await service.weeks({ ...input, limit: 1 }, signal());
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(first).toMatchObject({
+      totalCount: 2,
+      effectiveRange: { endDate: latest },
+      rows: [rows[1]],
+    });
+    expect(first.states).toHaveLength(52);
+    expect(
+      first.provenance.sourceUrls.some((url) => new URL(url).searchParams.get('aoi') === ''),
+    ).toBe(true);
+    const last = await service.weeks({ ...input, cursor: first.nextCursor! }, signal());
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    const explicit = await service.weeks({ ...input, states: ['AL', 'CT'] }, signal());
+    expect([...first.rows, ...last.rows]).toEqual(explicit.rows);
+    expect(explicit.rows).toEqual([rows[1], rows[0]]);
+  });
+  it('acquires every nationwide state once for streaks and preserves complete paging', async () => {
     const { service, fetcher } = fixture((url) => {
       const state = referenceBundle.states.find(
         (state) => state.state === url.searchParams.get('aoi'),
@@ -59,7 +94,9 @@ describe('canonical acquisition plans', () => {
               fips: `${state.id}001`,
               county: state.name,
               state: state.state,
-              nonConsecutiveWeeks: 1,
+              consecutiveWeeks: 1,
+              startDate: latest,
+              endDate: '2024-03-11',
             },
           ]
         : [];
@@ -70,7 +107,7 @@ describe('canonical acquisition plans', () => {
         endDate: latest,
         minCategory: 'D1',
         minWeeks: 1,
-        mode: 'non_consecutive',
+        mode: 'consecutive',
         limit: 200,
       },
       signal(),
@@ -770,6 +807,92 @@ describe('complete timeseries producer', () => {
 });
 
 describe('complete severity comparison producer', () => {
+  it('ranks by target with a missing baseline but never substitutes an unpublished date', async () => {
+    const { service, fetcher } = fixture((url) =>
+      url.searchParams.get('startdate') === '2/6/2024'
+        ? [raw('2024-02-06')]
+        : [raw(), raw(latest, { name: 'Alaska', dsci: 210 })],
+    );
+    const input = { scope: 'states', rankBy: 'value', baselineDate: '2024-02-06' } as const;
+    const ranked = await service.compare(input, signal());
+    expect(ranked.rows).toMatchObject([
+      { id: '02', rankedValue: 210, baselineValue: null, change: null },
+      { id: '01', rankedValue: 195, change: 0 },
+    ]);
+    expect(ranked.excludedAreas).toContainEqual(
+      expect.objectContaining({
+        area: expect.objectContaining({ id: '04' }),
+        missing: ['target', 'baseline'],
+      }),
+    );
+    const earlier = { ...input, baselineDate: '1998-02-01' };
+    const unavailable = await service.compare(earlier, signal());
+    expect(unavailable.rows).toMatchObject([
+      { baselineValue: null, change: null },
+      { baselineValue: null, change: null },
+    ]);
+    expect((await service.compare({ ...earlier, rankBy: undefined }, signal())).rows).toEqual([]);
+    expect((await service.compare({ ...input, date: '2024-03-12' }, signal())).rows).toEqual([]);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+  it.each(['asc', 'desc'] as const)(
+    'orders equal hundredth changes in %s order by ID',
+    async (direction) => {
+      const { service } = fixture((url) => {
+        const baseline = url.searchParams.get('startdate') === '2/6/2024';
+        return ['Alabama', 'Alaska', 'Arizona', 'Arkansas'].map((name, i) =>
+          raw(baseline ? '2024-02-06' : latest, {
+            name,
+            d2: (baseline ? [2.4, 0, 8.41, 0] : [2.41, 0.01, 8.42, 0.02])[i],
+          }),
+        );
+      });
+      const result = await service.compare(
+        { scope: 'states', metric: 'd2_d4', baselineDate: '2024-02-06', direction },
+        signal(),
+      );
+      const tied = direction === 'asc' ? result.rows.slice(0, 3) : result.rows.slice(1);
+      const rank = direction === 'asc' ? 1 : 2;
+      expect(tied.map((row) => [row.id, row.rank, row.change, row.rankedValue])).toEqual([
+        ['01', rank, 0.01, 0.01],
+        ['02', rank, 0.01, 0.01],
+        ['04', rank, 0.01, 0.01],
+      ]);
+      expect(result.rows.find((row) => row.id === '05')).toMatchObject({
+        rank: direction === 'asc' ? 4 : 1,
+        change: 0.02,
+      });
+    },
+  );
+  it('preserves published and null values while combining categorical peaks', async () => {
+    const { service } = fixture(() => [
+      raw('2024-02-13', { d3: 24.94, d4: 0 }),
+      raw('2024-02-20', { d3: 24.93, d4: 0 }),
+      raw('2024-02-27', { d3: 16.08, d4: 8.86 }),
+      raw(latest, { d3: 50, d4: null }),
+    ]);
+    const input = { areas: [state], startDate: '2024-02-13', endDate: latest };
+    expect((await service.timeseries(input, signal())).summary[0]?.peakD3D4?.value).toBe(50);
+    for (const metric of [
+      'area_percent',
+      'population_count',
+      'area_sq_miles',
+      'population_percent',
+    ] as const) {
+      const result = await service.timeseries(
+        { ...input, metric, statisticsType: 'categorical' },
+        signal(),
+      );
+      expect(result.rows[2]?.buckets).toMatchObject({ d3_only: 16.08, d4_only: 8.86 });
+      expect(result.summary[0]?.peakD3D4).toMatchObject({
+        value: 24.94,
+        mapDateRuns: [
+          { startMapDate: '2024-02-13', endMapDate: '2024-02-13' },
+          { startMapDate: '2024-02-27', endMapDate: '2024-02-27' },
+        ],
+      });
+    }
+  });
   it('ranks ties by canonical ID and omits areas without exact baseline values', async () => {
     const { service } = fixture((url) =>
       url.searchParams.get('startdate') === '2/6/2024'
@@ -892,7 +1015,9 @@ describe('authoritative weeks and immutable pagination', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
   it('continues county duration by FIPS after a suffix-free name', async () => {
-    const { service, fetcher } = fixture(() => streaks);
+    const { service, fetcher } = fixture((url) =>
+      streaks.filter((row) => row.fips === url.searchParams.get('aoi')),
+    );
     const countyInput = { ...input, states: undefined, limit: 1 };
     const first = await service.weeks({ ...countyInput, county: 'Autauga, AL' }, signal());
     expect(first).toMatchObject({ county: { id: '01001' }, totalCount: 2 });
@@ -951,10 +1076,12 @@ describe('authoritative weeks and immutable pagination', () => {
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
   it('preserves nonconsecutive source counts and exact county filtering', async () => {
-    const { service, fetcher } = fixture(() => [
-      { fips: '01001', county: 'Autauga County', state: 'AL', nonConsecutiveWeeks: 2 },
-      { fips: '01003', county: 'Baldwin County', state: 'AL', nonConsecutiveWeeks: 3 },
-    ]);
+    const { service, fetcher } = fixture((url) =>
+      [
+        { fips: '01001', county: 'Autauga County', state: 'AL', nonConsecutiveWeeks: 2 },
+        { fips: '01003', county: 'Baldwin County', state: 'AL', nonConsecutiveWeeks: 3 },
+      ].filter((row) => row.fips === url.searchParams.get('aoi')),
+    );
     const result = await service.weeks(
       { ...input, states: undefined, county: '01001', mode: 'non_consecutive' },
       signal(),
@@ -1011,6 +1138,35 @@ describe('authoritative weeks and immutable pagination', () => {
     expect(
       await service.weeks({ ...input, states: undefined, county: '01999' }, signal()),
     ).toMatchObject({ rows: [], totalCount: 0, states: ['AL'] });
-    expect(new URL(String(fetcher.mock.calls[1]?.[0])).searchParams.get('aoi')).toBe('AL');
+    expect(new URL(String(fetcher.mock.calls[1]?.[0])).searchParams.get('aoi')).toBe('01999');
+  });
+  it('rejects unexpected FIPS and state in direct county responses', async () => {
+    for (const mismatch of [{ fips: '01003' }, { state: 'TX' }]) {
+      const { service } = fixture(() => [{ ...streaks[0], ...mismatch }]);
+      await expect(
+        service.weeks({ ...input, states: undefined, county: '01001' }, signal()),
+      ).rejects.toMatchObject({ data: { reason: 'upstream_shape_invalid' } });
+    }
+  });
+  it('orders all streaks before paging and binds the normalized sort', async () => {
+    const { service, fetcher } = fixture(() => [...streaks].reverse());
+    const first = await service.weeks({ ...input, limit: 1 }, signal());
+    const county = await service.weeks(
+      { ...input, cursor: first.nextCursor!, sort: 'county' },
+      signal(),
+    );
+    expect(county.rows[0]?.startDate).toBe(latest);
+    await expect(
+      service.weeks({ ...input, cursor: first.nextCursor!, sort: 'longest' }, signal()),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_cursor' } });
+    const sorted = { ...input, limit: 2, sort: 'longest' } as const;
+    const page = await service.weeks(sorted, signal());
+    const last = await service.weeks({ ...sorted, cursor: page.nextCursor! }, signal());
+    expect([...page.rows, ...last.rows]).toMatchObject([
+      { ...streaks[2], endMayContinue: true },
+      { ...streaks[0], startMayExtendEarlier: true },
+      { ...streaks[1], endMayContinue: true },
+    ]);
+    expect(fetcher).toHaveBeenCalledTimes(3);
   });
 });

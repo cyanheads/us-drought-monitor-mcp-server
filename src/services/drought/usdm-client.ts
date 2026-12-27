@@ -4,9 +4,16 @@
  */
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from '@cyanheads/mcp-ts-core';
-import { McpError, serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
+import {
+  McpError,
+  serviceUnavailable,
+  timeout,
+  validationError,
+} from '@cyanheads/mcp-ts-core/errors';
 import { addDays, calendarDate, sourceDate, upstreamDate } from './dates.js';
-import { normalizeName, referenceBundle } from './reference-data.js';
+import { maxObservationQueryBytes, observationParameters } from './geography-plan.js';
+import { families, observationIdentity, type Raw, RawRow, shape } from './observation-identity.js';
+import { referenceBundle } from './reference-data.js';
 import {
   type Area,
   type AreaType,
@@ -23,54 +30,23 @@ import { usdmTransport } from './usdm-transport.js';
 
 /** Fixed official API origin; no caller-configurable URL surface. */
 export const USDM_ORIGIN = 'https://usdmdataservices.unl.edu';
+const mapOrigins = new Set([
+  'https://tigerweb.geo.census.gov',
+  'https://services5.arcgis.com',
+  'https://droughtmonitor.unl.edu',
+]);
+/** Process-wide number of upstream requests allowed in flight. */
+export const upstreamConcurrency = 3;
+const workflowTimeoutMs = 40_000;
 const MiB = 1024 * 1024;
-const families: Record<AreaType, string> = {
-  us: 'USStatistics',
-  state: 'StateStatistics',
-  county: 'CountyStatistics',
-  huc: 'HUCStatistics',
-  tribal: 'TribalStatistics',
-  climate_division: 'ClimateDivisionStatistics',
-  river_forecast_center: 'RiverForecastCenterStatistics',
-};
 const endpoints: Record<Metric, string> = {
   area_percent: 'GetDroughtSeverityStatisticsByAreaPercent',
   area_sq_miles: 'GetDroughtSeverityStatisticsByArea',
   population_percent: 'GetDroughtSeverityStatisticsByPopulationPercent',
   population_count: 'GetDroughtSeverityStatisticsByPopulation',
 };
-const RawRow = z
-  .object({
-    mapDate: z.string(),
-    validStart: z.string().optional(),
-    validEnd: z.string().optional(),
-    name: z.string().nullable().optional(),
-    riverForecastCenterName: z.string().nullable().optional(),
-    state: z.string().nullable().optional(),
-    stateAbbreviation: z.string().nullable().optional(),
-    county: z.string().nullable().optional(),
-    fips: z.string().nullable().optional(),
-    hucid: z.string().nullable().optional(),
-    hucId: z.string().nullable().optional(),
-    huc: z.string().nullable().optional(),
-    areaOfInterest: z.string().nullable().optional(),
-    none: z.number().finite().nullable().optional(),
-    d0: z.number().finite().nullable().optional(),
-    d1: z.number().finite().nullable().optional(),
-    d2: z.number().finite().nullable().optional(),
-    d3: z.number().finite().nullable().optional(),
-    d4: z.number().finite().nullable().optional(),
-    dsci: z.number().int().min(0).max(500).nullable().optional(),
-  })
-  .passthrough();
-type Raw = z.infer<typeof RawRow>;
-function shape(
-  message = 'USDM returned data incompatible with the requested geography or dates.',
-): never {
-  throw serviceUnavailable(message, { reason: 'upstream_shape_invalid', retryable: false });
-}
-function tooLarge(component: string): never {
-  throw validationError(
+function tooLarge(component: string) {
+  return validationError(
     'USDM request exceeds its bounded dataset budget; narrow dates or areas and retry.',
     {
       reason: 'dataset_too_large',
@@ -92,12 +68,21 @@ export class RequestBudget {
   normalizedRows = 0;
   normalizedBytes = 0;
   constructor(callerSignal: AbortSignal, plannedRequests = 1) {
-    this.signal = AbortSignal.any([
-      callerSignal,
-      this.controller.signal,
-      AbortSignal.timeout(40_000),
-    ]);
     this.preflight(plannedRequests);
+    const { controller } = this;
+    this.signal = AbortSignal.any([callerSignal, controller.signal]);
+    AbortSignal.timeout(workflowTimeoutMs).addEventListener(
+      'abort',
+      () => {
+        controller.abort(
+          timeout(
+            `USDM acquisition exceeded the ${workflowTimeoutMs / 1000}-second workflow deadline.`,
+            { reason: 'upstream_timeout', retryable: true },
+          ),
+        );
+      },
+      { once: true },
+    );
   }
   /** Cancel and settle every acquisition before returning its original failure. */
   async all<const T extends readonly unknown[]>(
@@ -140,12 +125,9 @@ export class RequestBudget {
   }
   /** Abort sibling work with the same actionable dataset error. */
   exceeded(component: string): never {
-    try {
-      tooLarge(component);
-    } catch (error) {
-      this.controller.abort(error);
-      throw error;
-    }
+    const error = tooLarge(component);
+    this.controller.abort(error);
+    throw error;
   }
 }
 /** One selector request, with the exact canonical identities allowed in its response. */
@@ -163,20 +145,32 @@ export interface MetricQuery extends ObservationQuery {
   metric: Metric;
   statisticsType: StatisticsType;
 }
-/** County threshold request, scoped to explicit supported state postal selectors. */
+/** One state, an exact county within that state, or nationwide totals. */
 export interface WeeksQuery {
   endDate: string;
   minCategory: 'D0' | 'D1' | 'D2' | 'D3' | 'D4';
   minWeeks: number;
   mode: 'consecutive' | 'non_consecutive';
+  selector: { state: string; county?: string } | { nationwide: true };
   startDate: string;
-  states: string[];
 }
+
+const countyFields = z.object({
+  fips: z.string().regex(/^\d{5}$/),
+  county: z.string(),
+  state: z.string(),
+});
+const streakSchema = countyFields.extend({
+  startDate: z.string(),
+  endDate: z.string(),
+  consecutiveWeeks: z.number().int().positive(),
+});
+const totalSchema = countyFields.extend({ nonConsecutiveWeeks: z.number().int().positive() });
 
 let active = 0;
 const waiters: (() => void)[] = [];
 async function slot(signal: AbortSignal): Promise<() => void> {
-  while (active >= 3) {
+  while (active >= upstreamConcurrency) {
     await new Promise<void>((resolve, reject) => {
       const wake = () => {
         signal.removeEventListener('abort', abort);
@@ -209,21 +203,46 @@ export class UsdmClient {
     budget: RequestBudget,
   ): Promise<unknown[]> {
     const url = new URL(`/api/${path}`, USDM_ORIGIN);
-    for (const [key, value] of Object.entries(parameters)) url.searchParams.set(key, value);
+    const encoded = new URLSearchParams(parameters).toString();
+    if (encoded.length > maxObservationQueryBytes) throw tooLarge('query_length');
+    url.search = encoded;
+    const body = await this.read(url, budget, 'application/json', 'statistics');
+    let json: unknown;
+    try {
+      json = JSON.parse(body);
+    } catch {
+      return shape('USDM returned malformed JSON.');
+    }
+    if (!Array.isArray(json)) return shape('USDM success response was not an array.');
+    return json;
+  }
+  /** Read map documents from the fixed public providers under the workflow budget. */
+  async document(
+    url: URL,
+    budget: RequestBudget,
+    accept: 'application/json' | 'application/xml',
+  ): Promise<string> {
+    if (!mapOrigins.has(url.origin) || url.username || url.password)
+      throw new TypeError('Unsupported map provider.');
+    return await this.read(new URL(url), budget, accept, 'map');
+  }
+  private async read(
+    url: URL,
+    budget: RequestBudget,
+    accept: 'application/json' | 'application/xml',
+    source: 'statistics' | 'map',
+  ): Promise<string> {
     budget.claim(url.href);
     const release = await slot(budget.signal);
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
-        const attemptController = new AbortController();
-        const signal = AbortSignal.any([
-          budget.signal,
-          attemptController.signal,
-          AbortSignal.timeout(15_000),
-        ]);
+        const signal = AbortSignal.any([budget.signal, AbortSignal.timeout(15_000)]);
         let retryAfterMs = 500;
+        let retryStatus = true;
         try {
+          signal.throwIfAborted();
           const response = await this.fetcher(url, {
-            headers: { Accept: 'application/json' },
+            headers: { Accept: accept },
             redirect: 'error',
             signal,
           });
@@ -253,8 +272,17 @@ export class UsdmClient {
               reader.releaseLock();
             }
           }
+          signal.throwIfAborted();
           const body = Buffer.concat(chunks).toString('utf8');
           if (!response.ok) {
+            if (source === 'map') {
+              retryStatus =
+                response.status === 429 || response.status === 408 || response.status >= 500;
+              throw serviceUnavailable(`Map source returned HTTP ${response.status}.`, {
+                reason: 'map_source_unavailable',
+                retryable: true,
+              });
+            }
             if (response.status === 429 || response.status >= 500)
               throw serviceUnavailable(
                 `USDM returned HTTP ${response.status}; retry the drought tool later.`,
@@ -271,30 +299,36 @@ export class UsdmClient {
               },
             );
           }
-          if (/^\s*<(?:!doctype\s+html|html[\s>])/i.test(body))
+          if (source === 'statistics' && /^\s*<(?:!doctype\s+html|html[\s>])/i.test(body))
             throw serviceUnavailable(
               'USDM returned an HTML response; retry the drought tool later.',
               { retryable: true },
             );
-          let json: unknown;
-          try {
-            json = JSON.parse(body);
-          } catch {
-            return shape('USDM returned malformed JSON.');
-          }
-          if (!Array.isArray(json)) return shape('USDM success response was not an array.');
-          return json;
+          return body;
         } catch (error) {
           budget.signal.throwIfAborted();
           const retryable = error instanceof McpError ? error.data?.retryable === true : true;
-          if (!retryable || attempt === 1) {
+          if (!retryStatus || !retryable || attempt === 1) {
             if (error instanceof McpError) throw error;
+            if (source === 'map')
+              throw serviceUnavailable('Could not retrieve the map document.', {
+                reason: 'map_source_unavailable',
+                retryable: true,
+              });
             throw serviceUnavailable(
               'USDM could not complete the request; retry the drought tool later.',
               { retryable: true },
             );
           }
-          await delay(Math.min(retryAfterMs, 40_000), undefined, { signal: budget.signal });
+          try {
+            await delay(Math.min(retryAfterMs, workflowTimeoutMs), undefined, {
+              signal: budget.signal,
+            });
+          } catch (delayError) {
+            // timers/promises wraps the original abort reason in AbortError.
+            budget.signal.throwIfAborted();
+            throw delayError;
+          }
         }
       }
       throw new Error('Unreachable retry state');
@@ -309,7 +343,6 @@ export class UsdmClient {
       throw validationError('startDate must not follow endDate.', { reason: 'invalid_date_range' });
     if (
       !query.aoi ||
-      query.aoi.length > 2048 ||
       !query.areas.length ||
       query.areas.some((area) => area.areaType !== query.areaType)
     )
@@ -318,83 +351,7 @@ export class UsdmClient {
       });
     if (query.areaType === 'huc' && !query.hucLevel)
       throw validationError('HUC calls require hucLevel.', { reason: 'invalid_area' });
-    return {
-      aoi: query.aoi,
-      startdate: upstreamDate(query.startDate),
-      enddate: upstreamDate(query.endDate),
-      ...(query.areaType === 'huc' ? { hucLevel: String(query.hucLevel) } : {}),
-    };
-  }
-  private identity(
-    raw: Raw,
-    query: ObservationQuery,
-    component: 'metric' | 'dsci',
-  ): Area | undefined {
-    let id: string | undefined;
-    if (query.areaType === 'us') id = (raw.areaOfInterest ?? raw.name)?.toLowerCase();
-    else if (query.areaType === 'county') id = raw.fips ?? undefined;
-    else if (query.areaType === 'huc') id = raw.hucid ?? raw.hucId ?? undefined;
-    else if (query.areaType === 'state') {
-      const label = raw.stateAbbreviation ?? raw.name ?? raw.state;
-      const state = referenceBundle.states.find(
-        (area) =>
-          area.id === label ||
-          area.state === label ||
-          (label && normalizeName(area.name) === normalizeName(label)),
-      );
-      if (!state) return shape('USDM returned an unmatched state label.');
-      id = state.id;
-    } else if (query.areaType === 'river_forecast_center') {
-      const label = raw.riverForecastCenterName ?? raw.name;
-      const area = query.areas.find(
-        (area) => label && normalizeName(area.name) === normalizeName(label),
-      );
-      if (!area) return shape('USDM returned an unmatched River Forecast Center name.');
-      id = area.id;
-    } else if (query.areaType === 'climate_division' && query.areas.length > 1) {
-      if (component === 'metric') {
-        id = typeof raw.climateDivisionsID === 'string' ? raw.climateDivisionsID : undefined;
-      } else {
-        const division =
-          typeof raw.climateDivision === 'number'
-            ? String(raw.climateDivision)
-            : raw.climateDivision;
-        if (!raw.state || typeof division !== 'string' || !/^\d{1,2}$/.test(division))
-          return shape('USDM omitted the state or within-state climate division number.');
-        id = query.areas.find(
-          (area) => area.state === raw.state && area.id.slice(2) === division.padStart(2, '0'),
-        )?.id;
-      }
-    } else {
-      if (query.areas.length !== 1)
-        return shape('Tribal requests require a single canonical selector.');
-      id = query.areas[0]?.id;
-    }
-    if (!id) return shape('USDM omitted the geography identity.');
-    const area = query.areas.find((area) => area.id === id);
-    if (!area) {
-      if (
-        query.areaType === 'county' &&
-        query.filterToRequested &&
-        /^\d{5}$/.test(id) &&
-        raw.state &&
-        query.aoi.split(',').includes(raw.state)
-      )
-        return undefined;
-      return shape();
-    }
-    const tribalName = typeof raw.tribalName === 'string' ? raw.tribalName : undefined;
-    const climateName = typeof raw.region === 'string' ? raw.region : undefined;
-    return {
-      ...area,
-      name:
-        raw.county ??
-        (query.areaType === 'state'
-          ? area.name
-          : (raw.huc ?? raw.riverForecastCenterName ?? raw.name ?? tribalName ?? climateName)) ??
-        area.name,
-      ...(raw.state ? { state: raw.state } : {}),
-    };
+    return observationParameters(query);
   }
   private normalize<T>(
     rows: unknown[],
@@ -422,7 +379,7 @@ export class UsdmClient {
         new Date(`${date}T00:00:00Z`).getUTCDay() !== 2
       )
         return shape();
-      const area = this.identity(raw, query, component);
+      const area = observationIdentity(raw, query, component);
       if (!area) continue;
       const key = `${area.id}:${date}`;
       if (seen.has(key)) return shape('USDM returned duplicate geography/date observations.');
@@ -507,9 +464,16 @@ export class UsdmClient {
     calendarDate(query.endDate);
     if (query.startDate > query.endDate)
       throw validationError('startDate must not follow endDate.', { reason: 'invalid_date_range' });
+    const selected = 'state' in query.selector ? query.selector : null;
+    const state = selected
+      ? referenceBundle.states.find((row) => row.state === selected.state)
+      : undefined;
     if (
-      !query.states.length ||
-      query.states.some((state) => !referenceBundle.states.some((row) => row.state === state)) ||
+      (selected
+        ? !state ||
+          (selected.county !== undefined &&
+            (!/^\d{5}$/.test(selected.county) || !selected.county.startsWith(state.id)))
+        : query.mode !== 'non_consecutive') ||
       !Number.isSafeInteger(query.minWeeks) ||
       query.minWeeks < 1
     )
@@ -520,7 +484,7 @@ export class UsdmClient {
     const rows = await this.request(
       `ConsecutiveNonConsecutiveStatistics/${consecutive ? 'GetConsecutiveWeeksCounty' : 'GetNonConsecutiveStatisticsCounty'}`,
       {
-        aoi: query.states.join(','),
+        aoi: selected ? (selected.county ?? selected.state) : '',
         startdate: upstreamDate(query.startDate),
         enddate: upstreamDate(query.endDate),
         dx: query.minCategory.slice(1),
@@ -528,52 +492,46 @@ export class UsdmClient {
       },
       budget,
     );
-    const schema = z.object({
-      fips: z.string().regex(/^\d{5}$/),
-      county: z.string(),
-      state: z.string(),
-      ...(consecutive
-        ? {
-            startDate: z.string(),
-            endDate: z.string(),
-            consecutiveWeeks: z.number().int().positive(),
-          }
-        : { nonConsecutiveWeeks: z.number().int().positive() }),
-    });
+    const schema = consecutive ? streakSchema : totalSchema;
+    const finalMonday = addDays(query.endDate, 6);
     const seen = new Set<string>();
     return rows.map((row) => {
       const parsed = schema.safeParse(row);
       if (!parsed.success) return shape();
       const raw = parsed.data;
-      if (!query.states.includes(raw.state)) return shape();
-      const item: WeeksObservation = { fips: raw.fips, county: raw.county, state: raw.state };
+      const jurisdiction = state ?? referenceBundle.states.find((row) => row.state === raw.state);
       if (
-        'startDate' in raw &&
-        typeof raw.startDate === 'string' &&
-        'endDate' in raw &&
-        typeof raw.endDate === 'string' &&
-        'consecutiveWeeks' in raw &&
-        typeof raw.consecutiveWeeks === 'number'
-      ) {
+        !jurisdiction ||
+        jurisdiction.state !== raw.state ||
+        !raw.fips.startsWith(jurisdiction.id) ||
+        (selected?.county !== undefined && raw.fips !== selected.county)
+      )
+        return shape();
+      let item: WeeksObservation;
+      if ('consecutiveWeeks' in raw) {
+        let startDate: string;
+        let endDate: string;
         try {
-          item.startDate = sourceDate(raw.startDate);
-          item.endDate = sourceDate(raw.endDate);
+          startDate = sourceDate(raw.startDate);
+          endDate = sourceDate(raw.endDate);
         } catch {
           return shape();
         }
-        item.consecutiveWeeks = raw.consecutiveWeeks;
-        item.startMayExtendEarlier = item.startDate === query.startDate;
-        item.endMayContinue = item.endDate === addDays(query.endDate, 6);
         if (
-          item.startDate < query.startDate ||
-          item.endDate > addDays(query.endDate, 6) ||
-          item.endDate < item.startDate ||
-          addDays(item.startDate, raw.consecutiveWeeks * 7 - 1) !== item.endDate
+          startDate < query.startDate ||
+          endDate > finalMonday ||
+          endDate < startDate ||
+          addDays(startDate, raw.consecutiveWeeks * 7 - 1) !== endDate
         )
           return shape();
-      }
-      if ('nonConsecutiveWeeks' in raw && typeof raw.nonConsecutiveWeeks === 'number')
-        item.nonConsecutiveWeeks = raw.nonConsecutiveWeeks;
+        item = {
+          ...raw,
+          startDate,
+          endDate,
+          startMayExtendEarlier: startDate === query.startDate,
+          endMayContinue: endDate === finalMonday,
+        };
+      } else item = raw;
       const key = `${item.fips}:${item.startDate ?? ''}`;
       if (seen.has(key)) return shape();
       seen.add(key);

@@ -31,7 +31,10 @@ describe('drought_list_reference public contract', () => {
         .filter((block) => block.type === 'text')
         .map((block) => block.text)
         .join('\n');
-      for (const row of page.records) expect(rendered).toContain(row.name);
+      const lines = rendered.split('\n').filter((line) => line.includes('Wide fixture '));
+      expect(lines).toHaveLength(200);
+      for (const [index, row] of page.records.entries())
+        expect(lines[index]).toContain(JSON.stringify(row.name));
       const last = await runToolContract(droughtListReferenceTool, {
         topic: 'counties',
         nameContains: 'Wide fixture',

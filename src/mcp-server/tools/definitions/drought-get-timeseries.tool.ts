@@ -11,10 +11,8 @@ import {
   producerPageMaximum,
 } from '../../../config/page-limits.js';
 import { dataframeService } from '../../../services/drought/dataframe-service.js';
-import {
-  droughtService,
-  isLegacyConnecticutCounty,
-} from '../../../services/drought/drought-service.js';
+import { droughtService } from '../../../services/drought/drought-service.js';
+import { isLegacyConnecticutCounty } from '../../../services/drought/geography-plan.js';
 import { pageProducer } from '../../../services/drought/producer-pagination.js';
 import {
   AreaSchema,
@@ -39,10 +37,16 @@ import {
 export const droughtGetTimeseriesTool = tool('drought_get_timeseries', {
   title: 'Get weekly drought observations',
   description:
-    'Get weekly drought metrics and experimental DSCI for 1–100 explicit areas sharing one geography type and HUC level. Resolve identifiers with drought_list_reference. Dates select inclusive Tuesday map weeks. Missing values remain null; summaries include every tied peak. Supply limit for an exact first page and continue in the staged table, or pass nextCursor with the same filters when analytics is disabled. Without a limit or cursor, disabled analytics returns complete series within acquisition limits.',
+    'Get weekly drought metrics and experimental DSCI for 1–100 selectors sharing one geography type and HUC level. Resolve identifiers with drought_list_reference. Only here, a county selector with a two-letter state postal code includes all counties in that state. Dates select inclusive Tuesday map weeks. Missing values remain null; summaries include every tied peak. Supply limit for an exact first page and continue in the staged table, or pass nextCursor with the same filters when analytics is disabled. Without a limit or cursor, disabled analytics returns complete series within acquisition limits.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   input: z.object({
-    areas: z.array(GeographySchema).min(1).max(100).describe('Explicit homogeneous geographies.'),
+    areas: z
+      .array(GeographySchema)
+      .min(1)
+      .max(100)
+      .describe(
+        'Selectors of one type and HUC level. County postal codes expand before deduplication. Invalid selectors use zero-based positions.',
+      ),
     startDate: z
       .string()
       .regex(/^\d{4}-\d{2}-\d{2}$/)
@@ -97,6 +101,14 @@ export const droughtGetTimeseriesTool = tool('drought_get_timeseries', {
     totalCount: z.number().int().optional().describe('Complete observation count when paging.'),
   },
   errors: [
+    {
+      reason: 'upstream_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      when: 'USDM acquisition exceeds the 40-second workflow deadline.',
+      recovery: 'Retry drought_get_timeseries with fewer areas or a shorter date range.',
+      retryable: true,
+      thrownBy: 'service',
+    },
     {
       reason: 'invalid_cursor',
       code: JsonRpcErrorCode.ValidationError,
@@ -165,7 +177,7 @@ export const droughtGetTimeseriesTool = tool('drought_get_timeseries', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'No latest publication is available.',
       recovery:
-        'Retry drought_get_current_severity later; call drought_list_reference with topic coverage for the publication schedule.',
+        'Retry drought_get_timeseries later. Call drought_list_reference with topic coverage for the publication schedule.',
       retryable: true,
       thrownBy: 'service',
     },

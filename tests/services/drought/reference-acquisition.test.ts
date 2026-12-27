@@ -5,10 +5,45 @@
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
-import { parseAoi, parsePipe } from '../../../scripts/update-reference-data.js';
+import { describe, expect, it, vi } from 'vitest';
+import { parseAoi, parsePipe, regionalTable } from '../../../scripts/update-reference-data.js';
 
 describe('official reference acquisition boundaries', () => {
+  it('walks NDMC pages in FID order and joins AOI aliases by GEOID', async () => {
+    const table =
+      '<table><tr><th>Area</th><th>AOI Value</th></tr><tr><td>Ca±on City, CO</td><td>13267</td></tr><tr><td>Example</td><td>00631</td></tr></table>';
+    const feature = (GEOID10: string, NAME10: string) => ({ attributes: { GEOID10, NAME10 } });
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(table))
+      .mockResolvedValueOnce(
+        Response.json({ features: [feature('00631', 'Example')], exceededTransferLimit: true }),
+      )
+      .mockResolvedValueOnce(Response.json({ features: [feature('13267', 'Cañon City, CO')] }));
+    vi.stubGlobal('fetch', fetcher);
+    try {
+      expect(await regionalTable('urban_area')).toMatchObject({
+        names: { '00631': 'Example', '13267': 'Cañon City, CO' },
+        observationAliases: { '13267': 'Ca±on City, CO' },
+      });
+      const urls = fetcher.mock.calls.slice(1).map(([url]) => new URL(String(url)));
+      expect(urls.map((url) => url.searchParams.get('resultOffset'))).toEqual(['0', '1']);
+      expect(urls.map((url) => url.searchParams.get('orderByFields'))).toEqual(['FID', 'FID']);
+      for (const features of [
+        [feature('00631', 'Example')],
+        [feature('00631', 'Example'), feature('00631', 'Example')],
+        [feature('00631', 'Example'), feature('13266', 'Wrong')],
+        [feature('00631', 'Example'), feature('13267', 'Example')],
+      ]) {
+        fetcher
+          .mockResolvedValueOnce(new Response(table))
+          .mockResolvedValueOnce(Response.json({ features }));
+        await expect(regionalTable('urban_area')).rejects.toThrow();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it('preserves pipe-delimited leading zeroes and rejects malformed records', () => {
     expect(parsePipe('STATE|STATEFP|COUNTYFP|COUNTYNAME\r\nAL|01|001|Autauga County\r\n')).toEqual([
       { STATE: 'AL', STATEFP: '01', COUNTYFP: '001', COUNTYNAME: 'Autauga County' },

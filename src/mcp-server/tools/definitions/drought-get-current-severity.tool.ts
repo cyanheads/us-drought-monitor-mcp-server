@@ -4,7 +4,9 @@
  */
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import type { CurrentInput } from '../../../services/drought/current-severity.js';
 import { droughtService } from '../../../services/drought/drought-service.js';
+import { CategorySchema, PointSchema } from '../../../services/drought/point-severity.js';
 import { AreaSchema, GeographySchema, ProvenanceSchema } from '../../../services/drought/types.js';
 import { renderWorkflow } from '../../../services/drought/workflow-format.js';
 import {
@@ -24,20 +26,36 @@ const ChangeSchema = z.object({
 export const droughtGetCurrentSeverityTool = tool('drought_get_current_severity', {
   title: 'Get a drought severity snapshot',
   description:
-    'Get current or dated drought severity, cumulative and categorical area percentages, area square miles, supported population counts and experimental upstream DSCI. Resolve identifiers with drought_list_reference. DSCI changes use exactly 4 and 52 weeks earlier; missing observations remain null. US selects both CONUS and Total.',
+    'Supply exactly one area or WGS84 point. A point returns the map category at the coordinates and separate statistics for the containing county. Get current or dated drought severity, cumulative and categorical area percentages, area square miles, supported population counts and experimental upstream DSCI. Resolve identifiers with drought_list_reference. DSCI changes use exactly 4 and 52 weeks earlier. Missing DSCI observations remain null. US selects both CONUS and Total. National and state snapshots include map images.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  input: z.object({
-    area: GeographySchema.describe('One exact geography selector.'),
-    date: z
-      .string()
-      .max(10)
-      .regex(/^(?:|\d{4}-\d{2}-\d{2})$/)
-      .optional()
-      .describe('Calendar date YYYY-MM-DD; defaults to latest published map.'),
-  }),
+  input: z
+    .object({
+      area: GeographySchema.optional().describe(
+        'One exact geography selector. Omit when supplying point.',
+      ),
+      point: PointSchema.optional().describe(
+        'WGS84 coordinates instead of area. Sent to Census TIGERweb and the drought archive.',
+      ),
+      date: z
+        .string()
+        .max(10)
+        .regex(/^(?:|\d{4}-\d{2}-\d{2})$/)
+        .optional()
+        .describe('Calendar date YYYY-MM-DD; defaults to latest published map.'),
+    })
+    .refine(
+      (input): input is CurrentInput => Boolean(input.area) !== Boolean(input.point),
+      'Supply exactly one of area or point.',
+    ),
   output: z.object({
     found: z.boolean().describe('At least one complete severity snapshot exists.'),
-    requestedArea: GeographySchema.describe('Original selector.'),
+    requestedArea: GeographySchema.optional().describe('Original selector for an area request.'),
+    requestedPoint: PointSchema.optional().describe('Original coordinates for a point request.'),
+    pointCategory: CategorySchema.nullable()
+      .optional()
+      .describe(
+        'Map category at the requested point, None outside drought and abnormal dryness, or null if undetermined. Independent of county snapshot availability.',
+      ),
     resolvedAreas: z.array(AreaSchema).describe('Resolved canonical areas.'),
     requestedDate: z.string().nullable().describe('Requested date, or null for latest.'),
     effectiveMapDate: z.string().nullable().describe('Containing Tuesday.'),
@@ -47,6 +65,10 @@ export const droughtGetCurrentSeverityTool = tool('drought_get_current_severity'
       .array(
         AreaSchema.extend({
           mapDate: z.string().describe('Exact map date.'),
+          mapImageUrl: z
+            .string()
+            .optional()
+            .describe('Official PNG for this national or state map.'),
           validStart: z.string().describe('Full Tuesday validity start.'),
           validEnd: z.string().describe('Full Monday validity end.'),
           areaPercentCumulative: CumulativeBucketsSchema.describe('Cumulative area percent.'),
@@ -78,6 +100,22 @@ export const droughtGetCurrentSeverityTool = tool('drought_get_current_severity'
       .describe('Geography selection, missing-data or coverage guidance.'),
   },
   errors: [
+    {
+      reason: 'map_source_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'The Census or drought archive lookup failed or could not confirm this week.',
+      recovery: 'Retry drought_get_current_severity later or supply an area for statistics alone.',
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'upstream_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      when: 'The snapshot request exceeded the shared upstream deadline.',
+      recovery: 'Retry drought_get_current_severity later with the same selector.',
+      retryable: true,
+      thrownBy: 'service',
+    },
     {
       reason: 'upstream_request_rejected',
       code: JsonRpcErrorCode.ValidationError,

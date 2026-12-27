@@ -12,6 +12,7 @@ import {
   type GeographyRecord,
   ReferenceBundleSchema,
 } from '../src/services/drought/reference-schema.js';
+import { type RegionalType, RegionalTypeSchema } from '../src/services/drought/types.js';
 
 const census = 'https://www2.census.gov/geo/docs/reference/';
 const aoi = 'https://droughtmonitor.unl.edu/DmData/DataDownload/AoiValues.aspx?';
@@ -33,13 +34,13 @@ const fetchedAt = new Date().toISOString();
 let fetches = 0;
 async function source(file: string, url: string): Promise<string> {
   if (captures) return readFile(`${captures}/${file}`, 'utf8');
-  if (++fetches > 15) throw new Error('Reference acquisition exceeds 15 public requests');
+  if (++fetches > 32) throw new Error('Reference acquisition exceeds 32 public requests');
   const response = await fetch(url, {
     headers: { Accept: 'application/json' },
     redirect: 'error',
     signal: AbortSignal.timeout(15_000),
   });
-  if (!response.ok) throw new Error(`Official reference source returned HTTP ${response.status}`);
+  if (!response.ok) throw new Error(`${file} returned HTTP ${response.status}`);
   return response.text();
 }
 function evidence(url: string, text: string, recordCount: number, vintage: string): void {
@@ -95,6 +96,88 @@ export function parseAoi(text: string): { id: string; name: string }[] {
     throw new Error('Empty or duplicate AOI identifiers');
   return rows;
 }
+const sources = {
+  fema_region: ['fema', /^\d+$/],
+  nws_region: ['nwsreg', /^[A-Z]{2}$/],
+  climate_hub: ['climhubs', /^\d+$/],
+  regional_climate_center: ['rcc', /^\d+$/],
+  drought_early_warning_system: ['rdews', /^\d+$/],
+  usace_district: ['usacedist', /^[A-Z]{3}$/],
+  usace_division: ['usacediv', /^[A-Z]{3}$/],
+  urban_area: ['urban', /^\d{5}$/],
+} as const;
+
+/** Require complete, ordered ArcGIS pages before pairing names by identifier. */
+async function layer(name: 'NWS_WFO' | 'Urban_Areas') {
+  const [code, label] = name === 'NWS_WFO' ? ['WFO', 'CityState'] : ['GEOID10', 'NAME10'];
+  const rows = new Map<string, string>();
+  for (;;) {
+    const params = new URLSearchParams({
+      where: '1=1',
+      outFields: `${code},${label}`,
+      returnGeometry: 'false',
+      orderByFields: 'FID',
+      resultRecordCount: '1000',
+      resultOffset: String(rows.size),
+      f: 'json',
+    });
+    const url = `https://services5.arcgis.com/0OTVzJS4K09zlixn/arcgis/rest/services/${name}/FeatureServer/0/query?${params}`;
+    const text = await source(`${name}-${rows.size}.json`, url);
+    const page = z
+      .object({
+        exceededTransferLimit: z.boolean().optional(),
+        features: z.array(z.object({ attributes: z.record(z.string(), z.string().min(1)) })).min(1),
+      })
+      .parse(JSON.parse(text));
+    for (const { attributes } of page.features) {
+      const id = attributes[code];
+      const value = attributes[label];
+      if (
+        !id ||
+        !value ||
+        rows.has(id) ||
+        !(name === 'NWS_WFO' ? /^[A-Z]{3}$/ : /^\d{5}$/).test(id)
+      )
+        throw new Error(`Malformed or duplicate ${name} feature`);
+      rows.set(id, value);
+    }
+    evidence(url, text, page.features.length, `NDMC ${name} ${fetchedAt.slice(0, 10)}`);
+    if (!page.exceededTransferLimit) return rows;
+  }
+}
+
+/** Keep AOI observation spellings separate from NDMC's urban display names. */
+export async function regionalTable(type: RegionalType) {
+  const aliases = new Map<string, string>();
+  let names: Map<string, string>;
+  if (type === 'weather_forecast_office') {
+    names = await layer('NWS_WFO');
+  } else {
+    const [topic, pattern] = sources[type];
+    const url = `${aoi}${topic}`;
+    const text = await source(`${topic}.html`, url);
+    const rows = parseAoi(text);
+    if (rows.some((row) => !pattern.test(row.id))) throw new Error(`Invalid ${topic} identifier`);
+    evidence(url, text, rows.length, `USDM AOI ${fetchedAt.slice(0, 10)}`);
+    if (type === 'urban_area') {
+      names = await layer('Urban_Areas');
+      if (names.size !== rows.length) throw new Error('Incomplete urban area coverage');
+      for (const { id, name } of rows) {
+        if (!names.has(id)) throw new Error(`No NDMC name for ${id}`);
+        if (names.get(id) !== name) aliases.set(id, name);
+      }
+    } else names = new Map(rows.map(({ id, name }) => [id, name]));
+  }
+  const labels = [...names.values(), ...aliases.values()];
+  if (new Set(labels).size !== labels.length)
+    throw new Error(`Ambiguous provider labels for ${type}`);
+  return {
+    names: Object.fromEntries(names),
+    observationAliases: Object.fromEntries(aliases),
+    sourceVintage: `${type === 'urban_area' ? 'USDM AOI and NDMC Urban_Areas' : type === 'weather_forecast_office' ? 'NDMC NWS_WFO' : 'USDM AOI'} ${fetchedAt.slice(0, 10)}`,
+  };
+}
+
 async function generate(): Promise<void> {
   const stateUrl = `${census}state.txt`;
   const stateText = await source('states.txt', stateUrl);
@@ -276,6 +359,8 @@ async function generate(): Promise<void> {
   }
   if (new Set(counties.map((row) => row.id)).size !== counties.length)
     throw new Error('Duplicate county identifiers');
+  const regions = new Map<RegionalType, Awaited<ReturnType<typeof regionalTable>>>();
+  for (const type of RegionalTypeSchema.options) regions.set(type, await regionalTable(type));
   const bundle = ReferenceBundleSchema.parse({
     schemaVersion: 1,
     bundleVersion: `${fetchedAt.slice(0, 10)}-${latest}`,
@@ -285,6 +370,7 @@ async function generate(): Promise<void> {
     tribal,
     climateDivisions,
     riverForecastCenters,
+    regions: Object.fromEntries(regions),
     huc,
   });
   const target = fileURLToPath(new URL('../src/data/reference.json', import.meta.url));
@@ -299,6 +385,9 @@ async function generate(): Promise<void> {
       tribal: tribal.length,
       climateDivisions: climateDivisions.length,
       riverForecastCenters: riverForecastCenters.length,
+      regions: Object.fromEntries(
+        [...regions].map(([type, data]) => [type, Object.keys(data.names).length]),
+      ),
       huc: Object.fromEntries(
         [2, 4, 6, 8].map((level) => [level, huc.filter((row) => row.hucLevel === level).length]),
       ),

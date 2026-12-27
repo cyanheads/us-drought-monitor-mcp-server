@@ -5,13 +5,15 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { effectiveLimit, pageLimit } from '../../../config/page-limits.js';
-import {
-  droughtService,
-  isLegacyConnecticutCounty,
-} from '../../../services/drought/drought-service.js';
+import { droughtService } from '../../../services/drought/drought-service.js';
+import { isLegacyConnecticutCounty } from '../../../services/drought/geography-plan.js';
 import { AreaSchema, ProvenanceSchema } from '../../../services/drought/types.js';
 import { renderWorkflow } from '../../../services/drought/workflow-format.js';
-import { RangeSchema, WeeksRowSchema } from '../../../services/drought/workflow-schema.js';
+import {
+  DurationSortSchema,
+  RangeSchema,
+  WeeksRowSchema,
+} from '../../../services/drought/workflow-schema.js';
 /** County durations retain observed window-bounded upstream streak boundaries. */
 export const droughtGetWeeksInDroughtTool = tool('drought_get_weeks_in_drought', {
   title: 'Get county weeks in drought',
@@ -42,6 +44,9 @@ export const droughtGetWeeksInDroughtTool = tool('drought_get_weeks_in_drought',
       .enum(['consecutive', 'non_consecutive'])
       .default('consecutive')
       .describe('Window-bounded consecutive streaks or qualifying week counts.'),
+    sort: DurationSortSchema.default('county').describe(
+      'Order by county FIPS then start date, or longest first with ties by FIPS then start date.',
+    ),
     states: z
       .array(z.string().max(200))
       .min(1)
@@ -65,6 +70,7 @@ export const droughtGetWeeksInDroughtTool = tool('drought_get_weeks_in_drought',
   output: z.object({
     guidance: z.string().optional().describe('Geography selection or coverage guidance.'),
     mode: z.enum(['consecutive', 'non_consecutive']).describe('Selected duration mode.'),
+    sort: DurationSortSchema.describe('Ordering applied to all qualifying rows before paging.'),
     minCategory: z.enum(['D0', 'D1', 'D2', 'D3', 'D4']).describe('Minimum category.'),
     minWeeks: z.number().int().describe('Minimum qualifying map weeks.'),
     thresholdRule: z
@@ -94,6 +100,14 @@ export const droughtGetWeeksInDroughtTool = tool('drought_get_weeks_in_drought',
     limitNotice: z.string().optional().describe('Disclosure when the requested limit was clamped.'),
   },
   errors: [
+    {
+      reason: 'upstream_timeout',
+      code: JsonRpcErrorCode.Timeout,
+      when: 'USDM acquisition exceeds the 40-second workflow deadline.',
+      recovery: 'Retry drought_get_weeks_in_drought with fewer states or a shorter date range.',
+      retryable: true,
+      thrownBy: 'service',
+    },
     {
       reason: 'upstream_request_rejected',
       code: JsonRpcErrorCode.ValidationError,
@@ -138,7 +152,7 @@ export const droughtGetWeeksInDroughtTool = tool('drought_get_weeks_in_drought',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'No latest publication is available.',
       recovery:
-        'Retry drought_get_current_severity later; call drought_list_reference with topic coverage for the publication schedule.',
+        'Retry drought_get_weeks_in_drought later. Call drought_list_reference with topic coverage for the publication schedule.',
       retryable: true,
       thrownBy: 'service',
     },

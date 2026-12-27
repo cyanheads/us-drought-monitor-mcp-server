@@ -133,13 +133,24 @@ export const SummarySchema = z
       .describe('Peak D3 through D4 and all ties.'),
   })
   .describe('Complete-series coverage and tied severity peaks for one area.');
+/** Published DSCI or cumulative percentage used for ranking. */
+export const ComparisonMetricSchema = z.enum(['dsci', 'd0_d4', 'd1_d4', 'd2_d4', 'd3_d4', 'd4']);
+/** The quantity used for ordering and competition ties. */
+export const RankBySchema = z.enum(['value', 'change']);
+/** Duration ordering before page selection. */
+export const DurationSortSchema = z.enum(['county', 'longest']);
+export type ComparisonMetric = z.infer<typeof ComparisonMetricSchema>;
+export type RankBy = z.infer<typeof RankBySchema>;
+export type DurationSort = z.infer<typeof DurationSortSchema>;
 /** Ranked severity value and exact optional baseline. */
 export const ComparisonRowSchema = AreaSchema.extend({
   row_id: z.number().int().describe('Stable sorted row index.'),
   targetValue: z.number().describe('Target severity in output unit.'),
   baselineValue: nullableNumber.describe('Baseline severity or null.'),
   change: nullableNumber.describe('Target minus baseline in changeUnit.'),
-  rankedValue: z.number().describe('Value used for ordering.'),
+  rankedValue: z
+    .number()
+    .describe('Ordered quantity in unit for value rankings or changeUnit for change rankings.'),
   rank: z.number().int().describe('Competition rank, preserving ties.'),
 }).describe('One ranked area with target severity and optional exact baseline.');
 /** Source-authoritative county durations. */

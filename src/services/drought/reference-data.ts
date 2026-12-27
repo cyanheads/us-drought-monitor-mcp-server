@@ -3,18 +3,29 @@
  * @module services/drought/reference-data
  */
 
+import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { decodeReferenceBundle } from './reference-bundle.js';
 import type { GeographyRecord, ReferenceRecord, ReferenceTopic } from './reference-schema.js';
-import type { Area, Geography, HucLevel } from './types.js';
-import { provenance } from './types.js';
+import { resolveSelectors } from './selector-errors.js';
+import type { Area, Geography, HucLevel, RegionalType } from './types.js';
+import { AreaTypeSchema, provenance, RegionalTypeSchema } from './types.js';
 
 /** Load assets relative to the module, independently of the caller's cwd. */
 export const referenceBundle = decodeReferenceBundle(
   JSON.parse(readFileSync(new URL('../../data/reference.json', import.meta.url), 'utf8')),
 );
+
+const regions = new Map<RegionalType, GeographyRecord[]>();
+for (const areaType of RegionalTypeSchema.options) {
+  const { names, sourceVintage } = referenceBundle.regions[areaType];
+  regions.set(
+    areaType,
+    Object.entries(names).map(([id, name]) => ({ id, name, areaType, sourceVintage })),
+  );
+}
 /** Exact-name normalization; does not infer boundaries or fuzzy-match. */
 export function normalizeName(value: string): string {
   return value
@@ -36,21 +47,32 @@ function ambiguousArea(): never {
     { reason: 'ambiguous_area' },
   );
 }
-function uniqueMatch(rows: GeographyRecord[], value: string): GeographyRecord | undefined {
-  const normalized = normalizeName(value);
-  const matches = rows.filter((row) => normalizeName(row.name) === normalized);
+const compact = (name: string) => name.replaceAll(' ', '');
+function uniqueMatch(
+  rows: GeographyRecord[],
+  value: string,
+  normalize = normalizeName,
+): GeographyRecord | undefined {
+  const normalized = normalize(value);
+  const matches = rows.filter((row) => normalize(row.name) === normalized);
   if (matches.length > 1) return ambiguousArea();
   return matches[0];
 }
-/** Resolve a state postal code, exact full name or two-digit FIPS. */
-export function resolveState(value: string): GeographyRecord {
+const compactName = (name: string) => compact(normalizeName(name));
+/** Resolve a state postal code, exact full name or two-digit FIPS inside a larger selector. */
+export function lookupState(value: string): GeographyRecord {
   const key = value.trim();
   const row =
     referenceBundle.states.find((state) => state.id === key || state.state === key.toUpperCase()) ??
-    uniqueMatch(referenceBundle.states, key);
+    uniqueMatch(referenceBundle.states, key) ??
+    uniqueMatch(referenceBundle.states, key, compactName);
   if (!row)
     throw notFound('State is not in the supported reference set.', { reason: 'unknown_area' });
   return row;
+}
+/** Resolve a single state filter, retaining the submitted value on failure. */
+export function resolveState(value: string) {
+  return resolveSelectors('state', [value], lookupState)[0];
 }
 /** A shape-valid identifier outside the bundle requires direct upstream lookup. */
 export interface AreaResolution {
@@ -93,7 +115,7 @@ export function resolveGeography(input: Geography): AreaResolution {
     if (/^\d+$/.test(value) && !/^\d{2}$/.test(value)) return invalid();
     if (/^\d{2}$/.test(value) && !referenceBundle.states.some((row) => row.id === value))
       return unknown();
-    return { areas: [resolveState(value)], requiresLookup: false };
+    return { areas: [lookupState(value)], requiresLookup: false };
   }
   if (input.areaType === 'county') {
     if (/^\d+$/.test(value)) {
@@ -103,7 +125,7 @@ export function resolveGeography(input: Geography): AreaResolution {
     }
     const comma = value.lastIndexOf(',');
     if (comma < 1) return invalid();
-    const state = resolveState(value.slice(comma + 1));
+    const state = lookupState(value.slice(comma + 1));
     const counties = referenceBundle.counties.filter((county) => county.state === state.state);
     const name = value.slice(0, comma);
     const exact = uniqueMatch(counties, name);
@@ -113,9 +135,17 @@ export function resolveGeography(input: Geography): AreaResolution {
     if (full.length > 1) return ambiguousArea();
     const spelled = full[0];
     if (spelled) return { areas: [spelled], requiresLookup: false };
-    const aliases = counties.filter(
+    let aliases = counties.filter(
       (row) => countyName(row.name.replace(countySuffix, '')) === normalized,
     );
+    if (!aliases.length) {
+      const match = uniqueMatch(counties, name, (text) => compact(countyName(text)));
+      if (match) return { areas: [match], requiresLookup: false };
+      const key = compact(normalized);
+      aliases = counties.filter(
+        (row) => compact(countyName(row.name.replace(countySuffix, ''))) === key,
+      );
+    }
     if (aliases.length === 2) {
       const county = aliases.find((row) => / County$/i.test(row.name));
       const city = aliases.find((row) => / City$/i.test(row.name));
@@ -149,9 +179,25 @@ export function resolveGeography(input: Geography): AreaResolution {
   if (input.areaType === 'river_forecast_center') {
     const row =
       referenceBundle.riverForecastCenters.find((area) => area.id === value.toUpperCase()) ??
-      uniqueMatch(referenceBundle.riverForecastCenters, value);
+      uniqueMatch(referenceBundle.riverForecastCenters, value) ??
+      uniqueMatch(referenceBundle.riverForecastCenters, value, compactName);
     if (!row)
       throw notFound('River Forecast Center is not in the official reference set.', {
+        reason: 'unknown_area',
+      });
+    return { areas: [row], requiresLookup: false };
+  }
+  if (input.areaType !== 'tribal') {
+    const family = regions.get(input.areaType);
+    assert(family);
+    const row =
+      family.find((area) => area.id === value.toUpperCase()) ??
+      (input.areaType === 'fema_region'
+        ? family.find((area) => area.name === `Region ${value.toUpperCase()}`)
+        : undefined) ??
+      uniqueMatch(family, value);
+    if (!row)
+      throw notFound('No matching identifier or name in the official reference set.', {
         reason: 'unknown_area',
       });
     return { areas: [row], requiresLookup: false };
@@ -216,9 +262,7 @@ const definitions: Partial<Record<ReferenceTopic, ReferenceRecord[]>> = {
         'Coverage begins 2000-01-04. Maps represent Tuesday through Monday and are usually published Thursday. This offline reference does not determine the latest published map.',
     },
   ],
-  area_types: (
-    ['us', 'state', 'county', 'huc', 'tribal', 'climate_division', 'river_forecast_center'] as const
-  ).map((id) => ({
+  area_types: AreaTypeSchema.options.map((id) => ({
     id,
     name: id,
     description:
@@ -229,11 +273,20 @@ const definitions: Partial<Record<ReferenceTopic, ReferenceRecord[]>> = {
       us: 'us | conus | total',
       state: 'postal code | two-digit FIPS | exact full name',
       county:
-        'five-digit FIPS | county or independent-city name, state; exact names first, shared bare names select the county with a notice; St./Ste. aliases accepted',
+        'five-digit FIPS | county or independent-city name, state | state postal code in time series only (excludes legacy Connecticut counties). Exact names first, shared bare names select the county with a notice. St./Ste. aliases accepted.',
       huc: 'exact 2/4/6/8 digits plus matching hucLevel',
       tribal: 'bundled GEOID including suffix',
       climate_division: 'four-digit bundled AOI id (not state FIPS)',
       river_forecast_center: 'bundled RFC code | exact RFC name',
+      fema_region: 'region number | Roman numeral | exact region name',
+      nws_region: 'two-letter NWS code | exact region name',
+      weather_forecast_office: 'three-letter WFO code | exact office name',
+      climate_hub: 'hub ID | exact hub name',
+      regional_climate_center: 'center ID | exact center name',
+      drought_early_warning_system: 'DEWS ID | exact system name',
+      usace_district: 'three-letter USACE code | exact district name',
+      usace_division: 'three-letter USACE code | exact division name',
+      urban_area: 'five-digit GEOID | exact urban area name including state',
     }[id],
     metrics: ['us', 'state', 'county'].includes(id) ? allMetrics : allMetrics.slice(0, 2),
   })),
@@ -278,7 +331,11 @@ export function listReference(input: ReferenceQuery) {
   const tokens = normalizeName(input.nameContains ?? '')
     .split(' ')
     .filter(Boolean);
+  const tokenless = Boolean(input.nameContains?.trim()) && !tokens.length;
+  const compactQuery = (input.topic === 'counties' ? tokens.map(foldCountyWord) : tokens).join('');
+  const regionalType = RegionalTypeSchema.options.find((type) => `${type}s` === input.topic);
   const family =
+    (regionalType ? regions.get(regionalType) : undefined) ??
     (
       {
         states: referenceBundle.states,
@@ -291,26 +348,44 @@ export function listReference(input: ReferenceQuery) {
     )[input.topic] ??
     definitions[input.topic] ??
     [];
-  const rows = family.filter((row) => {
-    if (
-      (state && (!('state' in row) || row.state !== state)) ||
-      (input.hucLevel !== undefined && (!('hucLevel' in row) || row.hucLevel !== input.hucLevel)) ||
-      (parentHuc && !row.id.startsWith(parentHuc))
-    )
-      return false;
-    const name = normalizeName(row.name);
-    const countyWords = input.topic === 'counties' ? name.split(' ').map(foldCountyWord) : [];
-    return tokens.every((token) => {
-      if (name.includes(token)) return true;
-      const folded = foldCountyWord(token);
-      return (folded === 'saint' || folded === 'sainte') && countyWords.includes(folded);
-    });
-  });
+  const extra: ReferenceRecord[] = [];
+  const rows: ReferenceRecord[] = tokenless
+    ? []
+    : family.filter((row) => {
+        if (
+          (state && (!('state' in row) || row.state !== state)) ||
+          (input.hucLevel !== undefined &&
+            (!('hucLevel' in row) || row.hucLevel !== input.hucLevel)) ||
+          (parentHuc && !row.id.startsWith(parentHuc))
+        )
+          return false;
+        if (!tokens.length) return true;
+        const name = normalizeName(row.name);
+        const countyWords = input.topic === 'counties' ? name.split(' ').map(foldCountyWord) : [];
+        const matched = tokens.every((token) => {
+          if (name.includes(token)) return true;
+          const folded = foldCountyWord(token);
+          return (folded === 'saint' || folded === 'sainte') && countyWords.includes(folded);
+        });
+        if (matched) return true;
+        const words = input.topic === 'counties' ? countyWords : name.split(' ');
+        const joined = words.join('');
+        let start = 0;
+        for (const word of words) {
+          if (joined.startsWith(compactQuery, start)) {
+            extra.push(row);
+            break;
+          }
+          start += word.length;
+        }
+        return false;
+      });
+  rows.push(...extra);
   const binding = createHash('sha256')
     .update(
       JSON.stringify({
         topic: input.topic,
-        tokens,
+        tokens: tokenless ? null : tokens,
         state,
         hucLevel: input.hucLevel,
         parentHuc,
@@ -365,6 +440,24 @@ export function listReference(input: ReferenceQuery) {
         return url.endsWith('?tribal');
       case 'river_forecast_centers':
         return url.endsWith('?rfc');
+      case 'fema_regions':
+        return url.endsWith('?fema');
+      case 'nws_regions':
+        return url.endsWith('?nwsreg');
+      case 'weather_forecast_offices':
+        return url.includes('/NWS_WFO/');
+      case 'climate_hubs':
+        return url.endsWith('?climhubs');
+      case 'regional_climate_centers':
+        return url.endsWith('?rcc');
+      case 'drought_early_warning_systems':
+        return url.endsWith('?rdews');
+      case 'usace_districts':
+        return url.endsWith('?usacedist');
+      case 'usace_divisions':
+        return url.endsWith('?usacediv');
+      case 'urban_areas':
+        return url.endsWith('?urban') || url.includes('/Urban_Areas/');
       case 'huc':
         return url.endsWith(`?huc${input.hucLevel}`);
       case 'dsci':
