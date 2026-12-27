@@ -13,7 +13,7 @@ function columnUnit(
   if (column.startsWith('areaSqMiles')) return 'square miles';
   if (column === 'populationCountCumulative') return 'people';
   if (column === 'dsci' || column.startsWith('dsciChange')) return 'index';
-  if (column === 'change')
+  if (column === 'change' || (column === 'rankedValue' && envelope.rankBy === 'change'))
     return typeof envelope.changeUnit === 'string' ? envelope.changeUnit : '';
   if (['buckets', 'targetValue', 'baselineValue', 'rankedValue'].includes(column)) {
     const units = [
@@ -35,7 +35,7 @@ export function renderWorkflow(value: unknown): string {
     .map(([field, item]) => {
       if (Array.isArray(item) && ['rows', 'snapshots'].includes(field) && item.every(isObjectRow)) {
         if (!item.length) return `## ${field}\n\n[]`;
-        return `## ${field}\n\n${renderTable(item, (column, rows) => columnUnit(column, rows, value))}`;
+        return `## ${field}\n\n${renderTable(item, (column, rows) => columnUnit(column, rows, value), field === 'snapshots')}`;
       }
       return `## ${field}\n\n${renderFields(item, field)}`;
     })
